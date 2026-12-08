@@ -66,6 +66,38 @@ test('readLiveModels keeps upstream order and maps the fields a route needs', ()
   assert.equal('input' in models[1], false)
 })
 
+test('readLiveModels drops audio, which a route cannot declare', () => {
+  const { models } = readLiveModels({
+    data: [
+      // `gemini-4-neon` as OpenRouter lists it. Mapping `audio` through failed every save of
+      // the route with `input[0] expected "text" | "image" but got "audio"`.
+      liveEntry('google/gemini-4-neon', { input_modalities: ['text', 'image', 'audio', 'video', 'file'] }),
+      // Text and audio with no image leaves nothing DSH can declare, so the field stays off.
+      liveEntry('a/speech-only', { input_modalities: ['text', 'audio'] }),
+    ],
+  })
+  assert.deepEqual(models[0].input, ['image'])
+  assert.equal('input' in models[1], false)
+})
+
+test('only an accepted modality is emitted, and an unlisted one drops', () => {
+  /* OpenRouter's own vocabulary, plus a word it has no report of: a modality the map has never
+     heard of must drop, not reach the route as a value the config writer refuses. */
+  for (const modality of ['text', 'image', 'audio', 'video', 'file', 'hologram']) {
+    const emitted = synthesizeModel('a/probe', { architecture: { input_modalities: [modality] } }).input ?? []
+    assert.deepEqual(
+      emitted.filter((value) => !['text', 'image'].includes(value)),
+      [],
+      `${modality} was emitted as a value llm-pi-ai does not accept`,
+    )
+  }
+  // The one modality DSH can declare is the one that survives.
+  assert.deepEqual(
+    synthesizeModel('a/vision', { architecture: { input_modalities: ['text', 'image'] } }).input,
+    ['image'],
+  )
+})
+
 test('readLiveModels drops batch endpoints by default and keeps other variants', () => {
   const payload = {
     data: [

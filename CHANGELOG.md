@@ -7,6 +7,18 @@ the config keys can still change.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An audio-capable model no longer blocks every save.** `lib/models-sync.js` mapped OpenRouter's
+  `audio` input modality through verbatim, but `llm-pi-ai` accepts only `text` and `image` in a
+  route model's `input[]`, and rejects the whole list over one other word. With a model such as
+  `google/gemini-4-neon` in the list, the Models page answered
+  `$.providers.openrouter.models[2].input[0] expected "text" | "image" but got "audio"` and nothing
+  could be saved. `audio` now drops with `video` and `file`, which have no DSH equivalent either,
+  so that model saves as `input: ["image"]`. The map is the allowlist — a modality it does not
+  name is dropped, and the unit tests probe the whole known vocabulary — and the host test now
+  writes an audio-bearing model and asserts the persisted entry carries `input: ["image"]`.
+
 ## [0.10.0] — 2026-11-16
 
 **The plugin has a terminal front door: one slash command that reads the relay and changes what a
