@@ -1280,7 +1280,7 @@ test('lists live models and adds only the ones the caller picks', async (t) => {
           id: 'moonshotai/kimi-k3.1-pro',
           name: 'MoonshotAI: Kimi K3.1 Pro',
           context_length: 1048576,
-          architecture: { input_modalities: ['text', 'image', 'video'] },
+          architecture: { input_modalities: ['text', 'image', 'audio', 'video'] },
           top_provider: { context_length: 1048576, max_completion_tokens: 943718 },
         },
         {
@@ -1340,6 +1340,9 @@ test('lists live models and adds only the ones the caller picks', async (t) => {
     catalogue.models.map((model) => [model.id, model.inRoute]),
     [['moonshotai/kimi-k3.1-pro', false], ['openai/gpt-6.1-terra', false]],
   )
+  /* The live entry declares audio and video. Neither can be written to a route, so only image
+     survives: a surviving "audio" rejected every save of the whole list (issue #11). */
+  assert.deepEqual(catalogue.models[0].input, ['image'])
   assert.equal(editor.writes.length, 0, 'reading the catalogue writes nothing')
 
   /* An unknown route is a client error, not a 500. */
@@ -1396,6 +1399,22 @@ test('lists live models and adds only the ones the caller picks', async (t) => {
   assert.deepEqual(again.already, ['openai/gpt-6.1-terra'])
   assert.equal(editor.rows.find((c) => c.entry?.options?.id === 'llm-pi-ai')
     .entry.options.config.providers.openrouter.models.length, 2)
+
+  /* The model whose listing declares audio and video is written with only the modality DSH can
+     represent: a persisted "audio" rejected the whole list, which is issue #11. */
+  const withAudio = await postJson(`${origin}/__openrouter-plus/models/add`, {
+    route: 'openrouter',
+    models: ['moonshotai/kimi-k3.1-pro'],
+  })
+  assert.equal(withAudio.status, 200)
+  assert.deepEqual((await withAudio.json()).added, ['moonshotai/kimi-k3.1-pro'])
+  const persisted = editor.rows.find((c) => c.entry?.options?.id === 'llm-pi-ai')
+    .entry.options.config.providers.openrouter.models
+  assert.equal(persisted.length, 3)
+  const kimi = persisted.find((model) => model.id === 'moonshotai/kimi-k3.1-pro')
+  assert.deepEqual(kimi.input, ['image'])
+  /* The hand-written entry is still byte-identical after three writes. */
+  assert.deepEqual(persisted[0], declared)
 })
 
 
