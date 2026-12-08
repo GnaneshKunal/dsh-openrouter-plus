@@ -7,6 +7,8 @@ the config keys can still change.
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-08
+
 ### Fixed
 
 - **An audio-capable model no longer blocks every save.** `lib/models-sync.js` mapped OpenRouter's
