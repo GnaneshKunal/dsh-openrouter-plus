@@ -7,6 +7,8 @@ the config keys can still change.
 
 ## [Unreleased]
 
+## [0.10.2] — 2026-12-18
+
 ### Fixed
 
 - **A model that names an OpenRouter preset is now routed by that preset.** A request whose model
