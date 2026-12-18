@@ -66,6 +66,7 @@ const {
   chipPaneRoot,
   chipPanes,
   chipRootCells,
+  openRouterPresetSlug,
   dictionaries,
   normalizePrecisionState,
   normalizeProviderList,
@@ -1996,4 +1997,28 @@ test('a sub-cent headline is not zero, and a zero-cost preset draws no bar', () 
   assert.equal(costBarWidth(29, 58), 50)
   assert.equal(costBarWidth(58, 0), 0, 'no leading cost means no bar')
   assert.equal(costBarWidth(1, 58), 2)
+})
+
+test('a model carrying an OpenRouter preset makes every routing cell read-only', () => {
+  assert.equal(openRouterPresetSlug('google/gemini-helium@preset/setu-flex'), 'setu-flex')
+  assert.equal(openRouterPresetSlug('@preset/setu-flex'), 'setu-flex')
+  assert.equal(openRouterPresetSlug('google/gemini-helium'), '')
+  assert.equal(openRouterPresetSlug(undefined), '')
+
+  const cells = chipRootCells(en, {
+    presetLabel: (id) => en('preset.' + id),
+    activePreset: 'standard',
+    switchingPreset: false,
+    floor: 'eight-bit-up',
+    provider: { tag: 'relace/fp4', name: 'Relace', tier: 'standard', precision: 'fp4' },
+    orPreset: 'setu-flex',
+  })
+  assert.deepEqual(cells.map((cell) => cell.facet), ['tier', 'precision', 'provider'])
+  assert.deepEqual(cells.map((cell) => cell.disabled), [true, true, true], 'the preset outranks a pin, so Provider locks too')
+  assert.deepEqual(cells.map((cell) => cell.value), ['Set by preset', 'Set by preset', 'Set by preset'])
+
+  assert.deepEqual(chipBadgeParts(en, 'Standard', { floor: 'any' }, null, 'setu-flex'), {
+    label: 'Preset',
+    precision: '\u00b7 setu-flex',
+  })
 })

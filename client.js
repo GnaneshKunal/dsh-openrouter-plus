@@ -526,6 +526,12 @@ window.__ModuleLoader__.load({
          cells are the endpoint's own, so they go read-only rather than state a choice the
          relay is not going to honour. */
       'chip.facet.provider': 'Provider',
+      /* A model id carrying `@preset/<slug>` is routed by that OpenRouter preset: the relay
+         writes nothing for it, so all three cells go read-only rather than offer a choice
+         that would never be sent. */
+      'chip.orPreset.badge': 'Preset',
+      'chip.orPreset.value': 'Set by preset',
+      'chip.orPreset.hint': 'This model uses the OpenRouter preset \u201c{slug}\u201d, which decides the tier, precision and provider. Nothing chosen here is sent.',
       'provider.auto': 'Auto',
       'provider.autoRow': 'Auto (OpenRouter routing)',
       'provider.auto.hint': 'No endpoint is pinned: OpenRouter routes this model itself.',
@@ -864,6 +870,11 @@ window.__ModuleLoader__.load({
       /* 第三个分面：手动固定一个 OpenRouter 上游端点，优先于中继本来会选的等级与精度下限。
          固定期间这两项由端点自身决定，因此两个单元格改为只读，而不是显示中继不会采用的选择。 */
       'chip.facet.provider': '提供商',
+      /* 模型 ID 带有 `@preset/<slug>` 时由该 OpenRouter 预设决定路由：中继不写入任何字段，
+         因此三个单元格都改为只读。 */
+      'chip.orPreset.badge': '预设',
+      'chip.orPreset.value': '由预设决定',
+      'chip.orPreset.hint': '此模型使用 OpenRouter 预设\u201c{slug}\u201d，等级、精度和提供商都由它决定，这里的选择不会被发送。',
       'provider.auto': '自动',
       'provider.autoRow': '自动（OpenRouter 路由）',
       'provider.auto.hint': '没有固定端点：由 OpenRouter 自行路由该模型。',
@@ -2034,6 +2045,17 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The OpenRouter preset a model id names (`google/x@preset/setu-flex` or the bare
+     * `@preset/setu-flex`), or '' when it names none. The same rule the relay applies, so
+     * the chip goes read-only for exactly the requests the relay leaves alone.
+     */
+    function openRouterPresetSlug(model) {
+      if (typeof model !== 'string') return '';
+      const match = /@preset\/([^\s:@]+)/i.exec(model);
+      return match === null ? '' : match[1];
+    }
+
+    /**
      * The two halves of the collapsed trigger, kept apart so the renderer can paint the floor in
      * the caption tone without re-parsing it out of a joined string: `Standard  ≥8-bit`, the way
      * the model seat prints "model  effort". `any` yields no precision half at all, so an
@@ -2044,7 +2066,11 @@ window.__ModuleLoader__.load({
      * would otherwise have chosen. Only the pinned form carries a separator, which is how the
      * released chip stays byte-for-byte the string it shipped with.
      */
-    function chipBadgeParts(t, presetLabel, precision, provider) {
+    function chipBadgeParts(t, presetLabel, precision, provider, orPreset) {
+      /* An OpenRouter preset outranks even a pin: the relay stands aside for it entirely. */
+      if (typeof orPreset === 'string' && orPreset !== '') {
+        return { label: t('chip.orPreset.badge'), precision: '\u00b7 ' + orPreset };
+      }
       const pin = normalizeProviderPin(provider);
       if (pin !== null) {
         return {
@@ -2135,6 +2161,22 @@ window.__ModuleLoader__.load({
       const precisionLabel = t('chip.facet.precision');
       const providerLabel = t('chip.facet.provider');
       const pin = normalizeProviderPin(known.provider);
+      /* An OpenRouter preset on the model id owns all three: nothing here is sent. */
+      const byPreset = typeof known.orPreset === 'string' && known.orPreset !== '';
+      if (byPreset) {
+        const value = t('chip.orPreset.value');
+        return [
+          ['tier', tierLabel],
+          ['precision', precisionLabel],
+          ['provider', providerLabel],
+        ].map((entry) => ({
+          facet: entry[0],
+          label: entry[1],
+          value: value,
+          disabled: true,
+          ariaLabel: t('chip.cellAria', { label: entry[1], value: value }),
+        }));
+      }
       const pinned = pin !== null;
       const tierValue = pinned
         ? providerTierLabel(t, pin.tier)
@@ -7524,7 +7566,10 @@ window.__ModuleLoader__.load({
          plugin already shipped. The two halves stay apart so the floor can be painted in the
          caption tone, the way the model seat paints its effort. A pinned endpoint replaces
          both halves with the endpoint it fixes. */
-      const badgeParts = pinnedProvider !== null
+      const orPreset = openRouterPresetSlug(modelKey);
+      const badgeParts = orPreset !== ''
+        ? chipBadgeParts(t, presetLabel(activePreset), { floor: shownFloor }, null, orPreset)
+        : pinnedProvider !== null
         ? chipBadgeParts(t, presetLabel(activePreset), { floor: shownFloor }, pinnedProvider)
         : pendingTier === null
           ? chipBadgeParts(t, presetLabel(activePreset), { floor: shownFloor })
@@ -7540,6 +7585,7 @@ window.__ModuleLoader__.load({
         switchingPreset: pendingTier !== null,
         floor: shownFloor,
         provider: pinnedProvider,
+        orPreset: orPreset,
       });
       const rows = pane === CHIP_PANE_ROOT
         ? []
@@ -8044,6 +8090,9 @@ window.__ModuleLoader__.load({
               'aria-busy': busy ? 'true' : undefined,
             },
             pane === CHIP_PANE_ROOT ? rootPane : drilledPane,
+            pane === CHIP_PANE_ROOT && orPreset !== ''
+              ? h('p', { style: CHIP_HINT_STYLE }, t('chip.orPreset.hint', { slug: orPreset }))
+              : null,
             errorLine,
           )
         : null;
@@ -8970,6 +9019,7 @@ window.__ModuleLoader__.load({
         providerTiers: PROVIDER_TIERS,
         providerPrecisions: PROVIDER_PRECISIONS,
         chipBadgeParts,
+        openRouterPresetSlug,
         chipBadgeLabel,
         chipFacetRows,
         /* The root pane and the pane ladder are the two-level menu's whole behaviour, so

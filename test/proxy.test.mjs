@@ -12,6 +12,7 @@ import {
   findUsage,
   normalizeRecipe,
   normalizeUserOption,
+  openRouterPresetOf,
   sessionKeyOf,
 } from '../lib/proxy.js'
 
@@ -1454,4 +1455,61 @@ test('the generation lookup is skipped when the response already named its provi
 
   assert.equal(records.at(-1).providerName, 'Together', 'the body wins')
   assert.deepEqual(asked, [], 'and no lookup is made at all')
+})
+
+test('openRouterPresetOf() reads all three ways a request can name a preset', () => {
+  assert.equal(openRouterPresetOf({ model: 'google/x@preset/setu-flex' }), 'setu-flex')
+  assert.equal(openRouterPresetOf({ model: '@preset/setu-flex' }), 'setu-flex')
+  assert.equal(openRouterPresetOf({ model: 'google/x', preset: ' setu-flex ' }), 'setu-flex')
+  assert.equal(openRouterPresetOf({ model: 'google/x' }), null)
+  assert.equal(openRouterPresetOf({ model: 'google/x:floor', preset: '' }), null)
+  assert.equal(openRouterPresetOf({}), null)
+})
+
+test('a request naming an OpenRouter preset is left to that preset, whatever the Session or the mount chose', async () => {
+  /** @type {Array<Record<string, unknown>>} */
+  const seen = []
+  const gateway = await startServer(async (req, res) => {
+    seen.push(JSON.parse((await readRequestBody(req)).toString('utf8')))
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+
+  /** @type {string[]} */
+  const asked = []
+  const { address } = await startRelay(gateway.origin, { '/flex/v1': 'flex', '/v1': null }, {
+    resolveTarget: () => ({ upstream: gateway.origin }),
+    resolveSessionRecipe: (session) => {
+      asked.push(session)
+      return {
+        preset: 'fastest-standard', serviceTier: 'default', sort: 'throughput', variant: null,
+        precision: 'fp8', quantizations: ['fp8'], pin: 'acme/fp8', pinChosen: 'acme/fp8',
+      }
+    },
+  })
+
+  const send = (path, body) => fetch(`${address.origin}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': 's1' },
+    body: JSON.stringify(body),
+  })
+
+  const suffixed = await send('/t/one/v1/chat', { model: 'google/x@preset/setu-flex', service_tier: 'priority' })
+  const mounted = await send('/t/one/flex/v1/chat', { model: 'google/x@preset/setu-flex' })
+  const field = await send('/t/one/v1/chat', { model: 'google/x', preset: 'setu-flex' })
+  const plain = await send('/t/one/v1/chat', { model: 'google/x' })
+
+  assert.deepEqual(seen[0], { model: 'google/x@preset/setu-flex' }, 'no tier, no provider block, and the client`s own tier is stripped')
+  assert.deepEqual(seen[1], { model: 'google/x@preset/setu-flex' }, 'an explicit tier mount stands aside too')
+  assert.deepEqual(seen[2], { model: 'google/x', preset: 'setu-flex' })
+  assert.deepEqual(asked, ['s1'], 'the Session is only consulted when no preset was named')
+
+  for (const response of [suffixed, mounted, field]) {
+    assert.equal(response.headers.get('x-oorp-tier'), 'passthrough')
+    assert.equal(response.headers.get('x-oorp-pin'), 'none')
+    assert.equal(response.headers.get('x-oorp-preset'), 'none')
+    assert.equal(response.headers.get('x-oorp-openrouter-preset'), 'setu-flex')
+  }
+  assert.equal(plain.headers.get('x-oorp-openrouter-preset'), null)
+  assert.equal(plain.headers.get('x-oorp-pin'), 'acme/fp8', 'a request without a preset is routed as before')
 })

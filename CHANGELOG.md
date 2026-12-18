@@ -7,6 +7,18 @@ the config keys can still change.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A model that names an OpenRouter preset is now routed by that preset.** A request whose model
+  carries `@preset/<slug>` (or is the bare `@preset/<slug>`, or sends a top-level `preset` field)
+  used to get the Session's tier written beside it, and OpenRouter lets a body field override the
+  preset's own — so `google/gemini-helium@preset/setu-flex` on a profile whose default is Standard
+  went out as `service_tier: "default"` and never reached flex. The relay now writes no tier, sort,
+  precision list, variant or pin for such a request, on a tier mount as well, and strips a
+  `service_tier` the client sent itself. The response carries `x-oorp-openrouter-preset: <slug>`.
+  In the composer chip the Tier, Precision and Provider cells go read-only for that model, the
+  badge reads `Preset · <slug>`, and the menu says why.
+
 ## [0.10.1] — 2026-12-08
 
 ### Fixed
