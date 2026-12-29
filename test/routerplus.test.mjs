@@ -120,11 +120,11 @@ test('normalizeProvider() trims, lowercases and falls back', () => {
   assert.equal(normalizeProvider('nope', 'routerplus'), 'routerplus')
 })
 
-test('providerOfTarget() keeps an explicit provider and leaves legacy targets on OpenRouter', () => {
+test('providerOfTarget() prefers an explicit provider, then the upstream host, then the fallback', () => {
   assert.equal(providerOfTarget({ provider: 'routerplus', upstream: 'https://openrouter.ai/api/v1' }), 'routerplus')
   assert.equal(providerOfTarget({ provider: 'openrouter', upstream: 'https://api.routerplus.com/v1' }), 'openrouter')
-  assert.equal(providerOfTarget({ provider: 'bogus', upstream: 'https://api.routerplus.com/v1' }), 'openrouter')
-  assert.equal(providerOfTarget({ upstream: 'https://api.routerplus.com/v1' }), 'openrouter', 'no silent migration on upgrade')
+  assert.equal(providerOfTarget({ provider: 'bogus', upstream: 'https://api.routerplus.com/v1' }), 'routerplus')
+  assert.equal(providerOfTarget({ upstream: 'https://api.routerplus.com/v1' }), 'routerplus', 'a legacy target detects RouterPlus')
   assert.equal(providerOfTarget({ upstream: 'https://openrouter.ai/api/v1' }), 'openrouter')
   assert.equal(providerOfTarget({ upstream: 'https://example.com/v1' }), 'openrouter')
   assert.equal(providerOfTarget({ upstream: 'https://example.com/v1' }, 'routerplus'), 'routerplus')

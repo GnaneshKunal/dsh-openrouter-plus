@@ -13,8 +13,9 @@ created or registered:
 - An unknown host defaults to `openrouter` for compatibility. Set `provider: routerplus` explicitly
   for a custom proxy.
 
-Existing targets without a `provider` field read as `openrouter`. The legacy global `upstream`
-also has a `provider` field, defaulting to `openrouter` or detected from its hostname.
+Existing targets without a `provider` field detect the provider from their upstream hostname.
+An unknown host falls back to `openrouter`. The legacy global `upstream` also has a `provider`
+field, defaulting to `openrouter` or detected from its hostname.
 
 ```yaml
 targets:

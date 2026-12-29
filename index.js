@@ -592,9 +592,9 @@ export function normalizeTargets(raw) {
     if (!id || !isPlainObject(value)) continue
     const upstream = targetUrl(value.upstream)
     if (!upstream) continue
-    // An existing target without a provider keeps the legacy OpenRouter meaning.
-    // Hostname detection runs when a new target is registered, not on upgrade.
-    const provider = normalizeProvider(value.provider, DEFAULT_PROVIDER)
+    // Detect known provider domains for legacy targets too, so a RouterPlus target
+    // created before the `provider` field existed uses the RouterPlus adapter.
+    const provider = normalizeProvider(value.provider, detectProvider(upstream) ?? DEFAULT_PROVIDER)
     const tier = provider !== 'routerplus' && typeof value.tier === 'string' && KNOWN_TIERS.includes(value.tier.trim().toLowerCase())
       ? value.tier.trim().toLowerCase()
       : null

@@ -312,7 +312,8 @@ Create or select a RouterPlus provider row with `baseURL: https://api.routerplus
 `tm_vk_…` key, then tick **Route through…** on its row. The strip detects `routerplus` from the
 hostname; its **Provider** select can override that for a custom gateway. One relay can serve an
 OpenRouter row and a RouterPlus row at the same time, each on its own `/t/<targetId>/v1` mount.
-Existing targets without a `provider` field keep the OpenRouter adapter until the switch is changed.
+Existing targets without a `provider` field detect it from the hostname. Unknown custom hosts
+default to OpenRouter until the switch is changed.
 
 In a RouterPlus Session, the composer chip carries **Routing**, **Provider** and **Tools**:
 

@@ -3190,8 +3190,8 @@ test('normalizeConfig records provider kinds and RouterPlus defaults', () => {
     },
   })
   assert.equal(detected.provider, 'routerplus', 'the global upstream detects a RouterPlus host')
-  assert.equal(detected.targets.rp.provider, 'openrouter', 'a legacy target without provider stays on OpenRouter')
-  assert.equal(detected.targets.rp.tier, null, 'a target without a tier is a passthrough mount')
+  assert.equal(detected.targets.rp.provider, 'routerplus', 'a legacy target detects RouterPlus from its domain')
+  assert.equal(detected.targets.rp.tier, null, 'RouterPlus targets carry no service tier')
   assert.equal(detected.targets.or.provider, 'openrouter')
   assert.equal(detected.targets.custom.provider, 'routerplus', 'an explicit provider wins over the domain')
   assert.equal(detected.targets.custom.tier, null)

@@ -13,7 +13,8 @@ the config keys can still change.
   routerplus`. The switch on a provider row and the target registry default it from the hostname
   (`openrouter.ai` → `openrouter`, `routerplus.com` and `api-in.routerplus.com` → `routerplus`),
   and the stored value can be changed explicitly for custom gateways. Existing targets without the
-  field keep OpenRouter behavior. The global upstream has its own `provider` field too.
+  field detect it from the hostname, with unknown custom hosts defaulting to OpenRouter. The
+  global upstream has its own `provider` field too.
 - **RouterPlus routing controls.** A RouterPlus Session has its own routing facet: `Auto`,
   `Cheapest` (`provider.sort: "price"`), `No fallback` (`allow_fallbacks: false`), `Strict
   parameters` (`require_parameters: true`), a provider pin (`only` + `allow_fallbacks: false`) and
