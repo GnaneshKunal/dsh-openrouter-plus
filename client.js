@@ -5340,12 +5340,12 @@ window.__ModuleLoader__.load({
           { style: sectionStyle() },
            h('h4', { style: H4_STYLE }, t('tools.section.caption')),
            h('p', { style: HINT_STYLE }, t('tools.section.hint')),
-           body,
            h('label', null, t('provider.kind'), ' ', h('select', {
              value: toolsProvider, disabled: busy,
              onChange: (event) => { setState({ status: 'loading', data: null, error: '' }); setError(''); setNotice(''); setToolsProvider(event.target.value); },
            }, h('option', { value: PROVIDER_OPENROUTER }, t('provider.kind.openrouter')),
               h('option', { value: PROVIDER_ROUTERPLUS }, t('provider.kind.routerplus')))),
+           body,
          );
 
       if (data === null) {
