@@ -62,6 +62,7 @@ dsh-llm-pi-ai ──► dsh-openrouter-plus relay ──► https://openrouter.a
 | `lib/reasoning.js` | config-bridge | `fillReasoning(route, { evidence, fallback }) -> { route, filled, unresolved }`; pure, no I/O |
 | `lib/auto-repair.js` | index.js | `createAutoRepair({ repair, onPatched, onError, delayMs })`; debounce + serialise one repair pass, injectable timers, pure |
 | `lib/models-sync.js` | models-page | `readLiveModels(payload)` → route entries; `annotateLive(models, existing)` → marks `inRoute`; `selectModels({ live, existing, selected })` → the new list. Pure, no I/O |
+| `lib/server-tools.js` | relay-core | `parseToolsCatalog(payload, maxBytes)`, `normalizeServerTools(raw)`, `normalizeToolParameters(value)`, `toolEntries(ids, parameters)`, `mergeServerTools(current, entries)`, `applyServerTools(body, entries)`, `apiFormatOf(api)`, `toolSupportsApi(tool, api)`, `fetchToolsCatalog(upstream, { fetch, authorization })`; the server-tools catalog, config and wire merge. Pure except the one bounded catalog read |
 | `lib/quantization.js` | relay-core | `normalizePrecision(raw) -> { floor, includeUnknown, allow }`, `precisionLabel(value)`, `PRECISION_IDS`, `QUANTIZATION_LEVELS`; the twelve-value enum materialised into the allowlist `provider.quantizations` accepts. Pure, no I/O |
 | `lib/endpoints.js` | relay-core | `parseEndpoints(payload, maxBytes)`, `levelsFrom(endpoints)`, `survives(allow, levels)`, `fetchEndpoints(upstream, model, { fetch })`; per-endpoint precision for admission control. Injected fetch, no network in tests |
 | `lib/providers.js` | relay-core | `parseProviders(payload, maxBytes)`, `sortProviders`, `groupProviders`, `findProvider`, `pinnedFacets`, `precisionLevels`, `tagsOf`, `readProviders(upstream, model, { fetch, authorization })`; the same listing read for *display* — full rows, dollars per million, the `latency`/`throughput` p50·p90 pair, groups in the model page's order. Injected fetch, no network in tests |
@@ -110,6 +111,9 @@ dispatch call, not a second implementation.
 | `POST /__openrouter-plus/provider-facts` | `{ providerFacts }` | `{ ok, providerFacts }`; one config write on the `providerFacts` key. A partial body is normalised rather than refused, so a hand-edited row reads the same as the page's checkboxes. The sort travels in the same object, so the flags, the percentiles and the order cost one write and one relay reload |
 | `GET /__openrouter-plus/provider?session=<id>&model=<id>` | — | `{ ok, session, provider: { tag, name, tier, precision } | null, chosen, model, available }`; what that Session pins *now* |
 | `POST /__openrouter-plus/provider` | `{ session, provider, model? }` | the same body; `provider: null` clears. **Memory only.** A slug the model's listing does not offer answers `404` |
+| `GET /__openrouter-plus/server-tools?session=<id>&refresh=1` | — | `{ ok, session, catalog, default, parameters, chosen, effective, inherited, fetchedAt, catalogError }` — the live server-tools catalog (read from `GET <upstream>/tools` with the caller's key, cached for `TOOLS_TTL_MS`), the profile preference, and what that Session would send now |
+| `POST /__openrouter-plus/server-tools` | `{ session, tools }` | the same body; `tools: null` (or absent) hands the Session back to the profile default, `[]` is an explicit none. **Memory only**, like `/tier`, `/precision` and `/provider` |
+| `POST /__openrouter-plus/server-tools/config` | `{ default, parameters }` | `{ ok, serverTools }`; one config write on the `serverTools` key. Unknown default ids are refused when the catalog is loaded |
 | `POST /__openrouter-plus/widget` | `{ enabled: boolean }` | `{ ok: true, usageWidget: { enabled } }`; one config write — the sidebar card's preference (`usageWidget` on the plugin row). A non-boolean `enabled` is a `400` |
 | `GET /__openrouter-plus/user-tracking` | — | `{ ok: true, userTracking: { enabled, id } }`; read from the live plugin row, not the boot snapshot, so a toggle is visible before the reload lands |
 | `POST /__openrouter-plus/user-tracking` | `{ enabled: boolean }` | `{ ok: true, userTracking: { enabled, id } }`; one config write on the `userTracking` key. Turning it on mints `dsh-<32 hex>` when no id is stored; turning it off keeps the id, so a re-enable sends the same value. A non-boolean `enabled` is a `400` |
@@ -297,6 +301,33 @@ background, and `precision.floorBypassed` in `/status` records it per model. A f
 preference, not a correctness requirement, so a miss costs one unfiltered request instead of a failed
 turn. The `any` floor reads nothing and writes nothing, which is what keeps an unconfigured profile
 byte-identical to one that predates the feature.
+
+### Server tools
+
+`applyRecipe` also merges `recipe.tools` — the `openrouter:*` entries the Host built from the
+Session's chosen ids and the profile's `serverTools.parameters` — into the body's `tools` array
+through `applyServerTools` (`lib/server-tools.js`). The merge is additive: the client's own
+function tools stay byte-identical, an entry with the same `type` is replaced with the configured
+parameters, and a non-array `tools` value is left alone. An empty list is a no-op, so a profile
+that never configured a tool sends exactly the body it sent before. A pin still writes its
+`provider` block and the tools beside it; a request naming an OpenRouter preset uses
+`PRESET_DEFERRAL` (which carries `tools: []`), so the preset decides alone.
+
+A subagent is a separate Session with its own id. `toolsForSession` walks the parent chain
+(`parentSession` on the DSH session header, resolved through the `sessions` service and cached
+for 60 s) and uses the nearest ancestor's chosen tools when the child has no choice of its own;
+an explicit child choice wins, and the profile default is the fallback. `/server-tools` reports
+`source: 'session' | 'parent' | 'default'` and the `parent` id it inherited from.
+
+The Host also tells the live Agent about the selection: `POST /server-tools` and an
+`agent/created` listener queue a short note through `agent.inject()` when the effective set is
+non-empty (and a "no longer selected" notice when cleared). That is a DSH-side context note,
+not part of the relay's body merge.
+
+The catalog is not the relay's business: the Host reads `GET <upstream>/tools` with the caller's
+own `Authorization` (captured from the last relayed request, or read from a provider row's
+`apiKeyEnv`), caches it for `TOOLS_TTL_MS`, and serves it at `/server-tools`. The relay only
+sees the already-built entries in the recipe.
 
 Returned object:
 
@@ -610,7 +641,12 @@ factory(require) { ... } })` call (see the decoration template). Inside:
   model list — and the effort level you picked stays picked because the selection was never touched.
   Its menu carries labels only; the descriptions are on the settings page. It renders nothing unless
   the Session's current provider sits on a `/t/<targetId>/…` mount and never calls
-  `settings.mutate`.
+  `settings.mutate`. A fourth **Tools** cell appears only when the Host answered
+  `/server-tools`: its pane is multi-select (`Profile default (…)`, `Off`, one toggle per catalog
+  tool), disables a tool the route's API does not support, and `POST`s the whole set to
+  `/server-tools`. The settings page's **Server tools** tab renders the catalog and each tool's
+  schema-driven parameter fields and saves the profile preference through
+  `/server-tools/config`.
 - **The sidebar spend card.** A fourth seat, `sidebar.footer.action` (a free `list` seat at the
   sidebar's foot, beside Settings), registered as
   `{ name: 'sidebar.footer.action', id: 'openrouter-plus-usage', order: 0 }` — keyed by our own id,

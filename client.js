@@ -145,7 +145,7 @@ window.__ModuleLoader__.load({
      * names. `tier`, `precision` and `provider` are the drilled panes, in root-cell order.
      */
     const CHIP_PANE_ROOT = 'root';
-    const CHIP_PANES = Object.freeze([CHIP_PANE_ROOT, 'tier', 'precision', 'provider']);
+    const CHIP_PANES = Object.freeze([CHIP_PANE_ROOT, 'tier', 'precision', 'provider', 'tools']);
 
     /**
      * Whether each floor admits endpoints whose precision nobody declared. Mirrors the
@@ -277,6 +277,225 @@ window.__ModuleLoader__.load({
       return PROVIDER_SORTS.includes(sort) ? sort : 'default';
     }
 
+    /** The server-tool id shape the Host accepts (`openrouter:<slug>`). */
+    const SERVER_TOOL_ID = /^openrouter:[a-z0-9][a-z0-9_-]{0,63}$/;
+
+    /** The API formats the catalog uses, in the order the settings page prints them. */
+    const TOOL_API_FORMATS = Object.freeze(['chat-completions', 'responses', 'anthropic-messages']);
+
+    /** The catalog API format a provider row's `api` names, or null when unknown. */
+    function toolApiFormatOf(api) {
+      const text = stringValue(api).trim().toLowerCase();
+      if (text === 'openai-completions' || text === 'chat-completions') return 'chat-completions';
+      if (text === 'openai-responses' || text === 'responses') return 'responses';
+      if (text === 'anthropic-messages' || text === 'messages') return 'anthropic-messages';
+      return null;
+    }
+
+    /** Whether a catalog tool can ride a route whose provider row declares `api`. */
+    function toolSupportsApi(tool, api) {
+      const format = toolApiFormatOf(api);
+      if (format === null) return true;
+      const formats = isPlainObject(tool) && Array.isArray(tool.supportedApiFormats) ? tool.supportedApiFormats : [];
+      if (formats.length === 0) return true;
+      return formats.includes(format);
+    }
+
+    /** One catalog tool, normalised; null when it is not a usable server tool. */
+    function normalizeToolDescriptor(raw) {
+      if (!isPlainObject(raw)) return null;
+      const id = stringValue(raw.id).trim();
+      if (!SERVER_TOOL_ID.test(id)) return null;
+      const formats = Array.isArray(raw.supportedApiFormats)
+        ? raw.supportedApiFormats.filter((format) => typeof format === 'string' && TOOL_API_FORMATS.includes(format))
+        : [];
+      const docsUrl = stringValue(raw.docsUrl).trim();
+      return {
+        id: id,
+        name: stringValue(raw.name).trim() || id,
+        summary: stringValue(raw.summary).trim(),
+        supportedApiFormats: formats,
+        parametersSchema: isPlainObject(raw.parametersSchema) ? raw.parametersSchema : null,
+        docsUrl: /^https?:\/\//i.test(docsUrl) ? docsUrl : '',
+      };
+    }
+
+    /** One `/server-tools` answer, normalised; null when the Host predates the route. */
+    function normalizeToolsState(payload) {
+      if (!isPlainObject(payload) || payload.ok !== true) return null;
+      const catalog = [];
+      const seen = new Set();
+      for (const raw of Array.isArray(payload.catalog) ? payload.catalog : []) {
+        const tool = normalizeToolDescriptor(raw);
+        if (tool === null || seen.has(tool.id)) continue;
+        seen.add(tool.id);
+        catalog.push(tool);
+      }
+      const ids = (value) => {
+        const out = [];
+        for (const raw of Array.isArray(value) ? value : []) {
+          const id = stringValue(raw).trim();
+          if (SERVER_TOOL_ID.test(id) && !out.includes(id)) out.push(id);
+        }
+        return out;
+      };
+      const parameters = {};
+      if (isPlainObject(payload.parameters)) {
+        for (const [id, value] of Object.entries(payload.parameters)) {
+          if (SERVER_TOOL_ID.test(id) && isPlainObject(value)) parameters[id] = value;
+        }
+      }
+      const chosen = Array.isArray(payload.chosen) ? ids(payload.chosen) : null;
+      const defaults = ids(payload.default);
+      const effective = Array.isArray(payload.effective) ? ids(payload.effective) : defaults;
+      return {
+        catalog: catalog,
+        default: defaults,
+        parameters: parameters,
+        chosen: chosen,
+        effective: effective,
+        inherited: payload.inherited === true || chosen === null,
+        fetchedAt: typeof payload.fetchedAt === 'number' ? payload.fetchedAt : null,
+        catalogError: stringValue(payload.catalogError).trim(),
+      };
+    }
+
+    /** The value the Tools cell states: Off, one name, or "first +N". */
+    function toolsCellValue(t, state) {
+      if (!isPlainObject(state)) return '';
+      const effective = Array.isArray(state.effective) ? state.effective : [];
+      if (effective.length === 0) return t('tools.cell.off');
+      const catalog = Array.isArray(state.catalog) ? state.catalog : [];
+      const nameOf = (id) => {
+        const tool = catalog.find((candidate) => candidate.id === id);
+        return tool === undefined ? id : tool.name;
+      };
+      const first = nameOf(effective[0]);
+      return effective.length === 1
+        ? first
+        : t('tools.cell.more', { name: first, count: String(effective.length - 1) });
+    }
+
+    /** The Tools pane's rows: inherit, Off, then one row per catalog tool. */
+    function toolsFacetRows(t, view) {
+      const known = isPlainObject(view) ? view : {};
+      const catalog = Array.isArray(known.catalog) ? known.catalog : [];
+      const defaults = Array.isArray(known.default) ? known.default : [];
+      const effective = Array.isArray(known.effective) ? known.effective : [];
+      const inherited = known.inherited === true;
+      const api = known.api;
+      const nameOf = (id) => {
+        const tool = catalog.find((candidate) => candidate.id === id);
+        return tool === undefined ? id : tool.name;
+      };
+      const defaultNames = defaults.map(nameOf);
+      const defaultSummary = defaultNames.length === 0 ? t('tools.inherit.none') : defaultNames.join(', ');
+      const rows = [
+        {
+          value: '',
+          key: 'inherit',
+          label: t('tools.inherit', { tools: defaultSummary }),
+          hint: '',
+          selected: inherited,
+        },
+        {
+          value: '__none__',
+          key: 'none',
+          label: t('tools.none'),
+          hint: '',
+          selected: !inherited && effective.length === 0,
+        },
+      ];
+      for (const tool of catalog) {
+        const supported = toolSupportsApi(tool, api);
+        const hint = supported
+          ? tool.summary
+          : tool.summary === ''
+            ? t('tools.unsupported')
+            : tool.summary + ' \u00b7 ' + t('tools.unsupported');
+        const selected = effective.includes(tool.id);
+        rows.push({
+          value: tool.id,
+          key: tool.id,
+          label: tool.name,
+          hint: hint,
+          selected: selected,
+          /* An unsupported tool cannot be turned on for this route, but one already on
+             (from the profile default) can still be turned off for this Session. */
+          disabled: !supported && !selected,
+        });
+      }
+      return rows;
+    }
+
+    /** The POST body for a Session's tool choice; `null` hands it back to the default. */
+    function toolsPostBody(sessionId, tools) {
+      return { session: sessionId, tools: Array.isArray(tools) ? tools : null };
+    }
+
+    /** The parameter fields a tool's JSON schema describes, for the settings form. */
+    function toolParamFields(schema) {
+      if (!isPlainObject(schema) || !isPlainObject(schema.properties)) return [];
+      const fields = [];
+      for (const [key, raw] of Object.entries(schema.properties)) {
+        if (!isPlainObject(raw)) continue;
+        const type = Array.isArray(raw.type) ? raw.type.find((entry) => entry !== 'null') : raw.type;
+        const enumValues = Array.isArray(raw.enum)
+          ? raw.enum.filter((value) => typeof value === 'string' || typeof value === 'number')
+          : [];
+        let kind = 'string';
+        if (enumValues.length > 0) kind = 'enum';
+        else if (type === 'boolean') kind = 'boolean';
+        else if (type === 'integer' || type === 'number') kind = 'number';
+        else if (type === 'array' && isPlainObject(raw.items) && raw.items.type === 'string') kind = 'list';
+        else if (type === 'object' || Array.isArray(raw.oneOf) || Array.isArray(raw.anyOf)) kind = 'json';
+        fields.push({
+          key: key,
+          kind: kind,
+          options: enumValues.map((value) => String(value)),
+          min: typeof raw.minimum === 'number' ? raw.minimum : null,
+          max: typeof raw.maximum === 'number' ? raw.maximum : null,
+          integer: type === 'integer',
+        });
+      }
+      return fields;
+    }
+
+    /** A parameter value as the form's text input shows it. */
+    function toolParamText(value) {
+      if (value === undefined || value === null) return '';
+      if (Array.isArray(value)) return value.join(', ');
+      if (typeof value === 'object') return JSON.stringify(value);
+      return String(value);
+    }
+
+    /** Parse a comma-separated list input. */
+    function toolParamList(text) {
+      return stringValue(text)
+        .split(',')
+        .map((item) => item.trim())
+        .filter((item) => item !== '');
+    }
+
+    /** The profile server-tools draft, normalised. */
+    function normalizeServerToolsDraft(raw) {
+      const source = isPlainObject(raw) ? raw : {};
+      const defaults = [];
+      for (const value of Array.isArray(source.default) ? source.default : []) {
+        const id = stringValue(value).trim();
+        if (SERVER_TOOL_ID.test(id) && !defaults.includes(id)) defaults.push(id);
+      }
+      const parameters = {};
+      if (isPlainObject(source.parameters)) {
+        for (const [id, value] of Object.entries(source.parameters)) {
+          if (SERVER_TOOL_ID.test(id) && isPlainObject(value) && Object.keys(value).length > 0) {
+            parameters[id] = value;
+          }
+        }
+      }
+      return { default: defaults, parameters: parameters };
+    }
+
     /**
      * Whether two facts objects state the same thing.
      *
@@ -342,6 +561,7 @@ window.__ModuleLoader__.load({
       'settings.tabsAria': 'OpenRouter Plus settings sections',
       'settings.tab.overview': 'Overview',
       'settings.tab.routing': 'Routing',
+      'settings.tab.tools': 'Server tools',
       'settings.tab.endpoints': 'Endpoints',
       'settings.tab.display': 'Provider list',
       'settings.tab.privacy': 'Privacy',
@@ -532,6 +752,47 @@ window.__ModuleLoader__.load({
       'chip.orPreset.badge': 'Preset',
       'chip.orPreset.value': 'Set by preset',
       'chip.orPreset.hint': 'This model uses the OpenRouter preset \u201c{slug}\u201d, which decides the tier, precision and provider. Nothing chosen here is sent.',
+      'settings.tab.tools': 'Server tools',
+
+      /* The fourth facet: OpenRouter server tools the model may call during a request.
+         The profile default is a set; the chip toggles the set for one Session. */
+      'chip.facet.tools': 'Tools',
+      'tools.cell.off': 'Off',
+      'tools.cell.more': '{name} +{count}',
+      'tools.listAria': 'Server tools for {name}',
+      'tools.inherit': 'Profile default ({tools})',
+      'tools.inherit.none': 'none',
+      'tools.none': 'Off',
+      'tools.hint': 'OpenRouter runs these tools server-side. The model decides when to call them; ask it to use the server tool, not DSH search.',
+      'tools.unsupported': 'Not supported by this route\u2019s API',
+      'tools.error': 'Could not set server tools: {message}',
+      'tools.unavailable': 'Server tools are unavailable: {message}',
+      'tools.catalogEmpty': 'The upstream catalog lists no server tools.',
+      'tools.api.chat-completions': 'Chat Completions',
+      'tools.api.responses': 'Responses',
+      'tools.api.anthropic-messages': 'Messages',
+      'tools.param.default': 'Default',
+      'tools.param.invalidJson': 'Invalid JSON for {field}',
+      'tools.param.jsonPlaceholder': 'JSON value',
+      'tools.param.listPlaceholder': 'Comma-separated',
+      'tools.section.caption': 'Server tools',
+      'tools.section.hint': 'Tools OpenRouter runs server-side. Ticked tools are enabled for a new Session; the composer chip overrides them for one Session. The model must call them \u2014 ask it to use the server tool, not DSH search.',
+      'tools.defaultCaption': 'Enabled by default',
+      'tools.paramsCaption': 'Parameters',
+      'tools.save': 'Save server tools',
+      'tools.saving': 'Saving\u2026',
+      'tools.saved': 'Saved the server tools.',
+      'tools.refresh': 'Refresh catalog',
+      'tools.refreshing': 'Refreshing\u2026',
+      'tools.loading': 'Loading server tools\u2026',
+      'tools.catalogError': 'Could not read the server-tools catalog: {message}',
+      'tools.noKey': 'No OpenRouter key is available yet. Send one request through the relay or set the provider row\u2019s key.',
+      'tools.docs': 'Docs',
+      'tools.enabledAria': 'Enable {name} by default',
+      'tools.paramAria': '{name} parameter {param}',
+      'tools.saveFailed': 'Could not save server tools: {message}',
+      'tools.noticeSaved': 'Saved the server tools.',
+      'tools.unsaved': 'Unsaved changes',
       'provider.auto': 'Auto',
       'provider.autoRow': 'Auto (OpenRouter routing)',
       'provider.auto.hint': 'No endpoint is pinned: OpenRouter routes this model itself.',
@@ -699,6 +960,7 @@ window.__ModuleLoader__.load({
       'settings.tabsAria': 'OpenRouter Plus 设置分区',
       'settings.tab.overview': '概览',
       'settings.tab.routing': '路由',
+      'settings.tab.tools': '服务器工具',
       'settings.tab.endpoints': '端点',
       'settings.tab.display': '提供方列表',
       'settings.tab.privacy': '隐私',
@@ -875,6 +1137,45 @@ window.__ModuleLoader__.load({
       'chip.orPreset.badge': '预设',
       'chip.orPreset.value': '由预设决定',
       'chip.orPreset.hint': '此模型使用 OpenRouter 预设\u201c{slug}\u201d，等级、精度和提供商都由它决定，这里的选择不会被发送。',
+      'settings.tab.tools': '服务器工具',
+
+      'chip.facet.tools': '工具',
+      'tools.cell.off': '关闭',
+      'tools.cell.more': '{name} 等 {count} 项',
+      'tools.listAria': '{name} 的服务器工具',
+      'tools.inherit': '配置默认值（{tools}）',
+      'tools.inherit.none': '无',
+      'tools.none': '关闭',
+      'tools.hint': '这些工具由 OpenRouter 在服务端运行，模型自行决定何时调用；请要求模型使用服务器工具，而不是 DSH 搜索。',
+      'tools.unsupported': '此路由的 API 不支持该工具',
+      'tools.error': '无法设置服务器工具：{message}',
+      'tools.unavailable': '服务器工具不可用：{message}',
+      'tools.catalogEmpty': '上游目录未列出任何服务器工具。',
+      'tools.api.chat-completions': '对话补全接口',
+      'tools.api.responses': '响应接口',
+      'tools.api.anthropic-messages': '消息接口',
+      'tools.param.default': '默认',
+      'tools.param.invalidJson': '{field} 的 JSON 无效',
+      'tools.param.jsonPlaceholder': 'JSON 值',
+      'tools.param.listPlaceholder': '用逗号分隔',
+      'tools.section.caption': '服务器工具',
+      'tools.section.hint': '由 OpenRouter 在服务端运行的工具。勾选的工具会对新会话启用；输入框旁的菜单可为单个会话覆盖。模型必须主动调用它们——请要求模型使用服务器工具，而不是 DSH 搜索。',
+      'tools.defaultCaption': '默认启用',
+      'tools.paramsCaption': '参数',
+      'tools.save': '保存服务器工具',
+      'tools.saving': '正在保存…',
+      'tools.saved': '已保存服务器工具。',
+      'tools.refresh': '刷新目录',
+      'tools.refreshing': '正在刷新…',
+      'tools.loading': '正在加载服务器工具…',
+      'tools.catalogError': '无法读取服务器工具目录：{message}',
+      'tools.noKey': '尚无可用的 OpenRouter 密钥。请先通过中继发送一次请求，或设置提供商行的密钥。',
+      'tools.docs': '文档',
+      'tools.enabledAria': '默认启用 {name}',
+      'tools.paramAria': '{name} 的参数 {param}',
+      'tools.saveFailed': '无法保存服务器工具：{message}',
+      'tools.noticeSaved': '已保存服务器工具。',
+      'tools.unsaved': '有未保存的更改',
       'provider.auto': '自动',
       'provider.autoRow': '自动（OpenRouter 路由）',
       'provider.auto.hint': '没有固定端点：由 OpenRouter 自行路由该模型。',
@@ -2090,6 +2391,7 @@ window.__ModuleLoader__.load({
      * component; the endpoint pane adds heading rows, which are labels rather than options.
      */
     function chipFacetRows(t, facet, view) {
+      if (facet === 'tools') return toolsFacetRows(t, view);
       if (facet === 'provider') return providerFacetRows(t, view);
       if (facet === 'precision') {
         /* The inherit row mirrors Tier's: it stops choosing for this Session and names the
@@ -2160,16 +2462,22 @@ window.__ModuleLoader__.load({
       const tierLabel = t('chip.facet.tier');
       const precisionLabel = t('chip.facet.precision');
       const providerLabel = t('chip.facet.provider');
+      const toolsLabel = t('chip.facet.tools');
       const pin = normalizeProviderPin(known.provider);
-      /* An OpenRouter preset on the model id owns all three: nothing here is sent. */
+      /* The Tools cell exists only when the Host answered `/server-tools`: an older Host
+         keeps the three-cell menu it shipped with instead of offering a 404ing write. */
+      const hasTools = isPlainObject(known.tools);
+      /* An OpenRouter preset on the model id owns all cells: nothing here is sent. */
       const byPreset = typeof known.orPreset === 'string' && known.orPreset !== '';
       if (byPreset) {
         const value = t('chip.orPreset.value');
-        return [
+        const facets = [
           ['tier', tierLabel],
           ['precision', precisionLabel],
           ['provider', providerLabel],
-        ].map((entry) => ({
+        ];
+        if (hasTools) facets.push(['tools', toolsLabel]);
+        return facets.map((entry) => ({
           facet: entry[0],
           label: entry[1],
           value: value,
@@ -2190,7 +2498,7 @@ window.__ModuleLoader__.load({
           ? t('precision.row.any')
           : precisionShortLabel(t, floor);
       const providerValue = pinnedProviderLabel(t, pin);
-      return [
+      const cells = [
         {
           facet: 'tier',
           label: tierLabel,
@@ -2213,6 +2521,17 @@ window.__ModuleLoader__.load({
           ariaLabel: t('chip.cellAria', { label: providerLabel, value: providerValue }),
         },
       ];
+      if (hasTools) {
+        const toolsValue = toolsCellValue(t, known.tools);
+        cells.push({
+          facet: 'tools',
+          label: toolsLabel,
+          value: toolsValue,
+          disabled: false,
+          ariaLabel: t('chip.cellAria', { label: toolsLabel, value: toolsValue }),
+        });
+      }
+      return cells;
     }
 
     /**
@@ -2879,7 +3198,7 @@ window.__ModuleLoader__.load({
      * the modal's own layer so the bar covers what moves under it instead of drawing a
      * coloured band across the page.
      */
-    const SETTINGS_TAB_IDS = Object.freeze(['overview', 'routing', 'endpoints', 'display', 'privacy']);
+    const SETTINGS_TAB_IDS = Object.freeze(['overview', 'routing', 'tools', 'endpoints', 'display', 'privacy']);
     const SETTINGS_TAB_ID_PREFIX = 'openrouter-plus-tab-';
     const SETTINGS_TAB_PANEL_ID = 'openrouter-plus-settings-panel';
     const SETTINGS_TAB_BAR_STYLE = {
@@ -3661,6 +3980,47 @@ window.__ModuleLoader__.load({
       };
     }
 
+    function textInputStyle(state) {
+      const disabled = state.disabled === true;
+      return {
+        margin: 0,
+        padding: '3px 6px',
+        minHeight: '24px',
+        boxSizing: 'border-box',
+        border: '1px solid ' + COLORS.borderStrong,
+        borderRadius: 'var(--dsw-radius-sm, 6px)',
+        background: COLORS.layerTwo,
+        color: COLORS.primary,
+        font: FONTS.small,
+        lineHeight: '18px',
+        minWidth: '140px',
+        opacity: disabled ? 0.55 : 1,
+        outline: state.focused ? '2px solid ' + COLORS.brand : 'none',
+        outlineOffset: '2px',
+      };
+    }
+
+    function textAreaStyle(state) {
+      const disabled = state.disabled === true;
+      return {
+        margin: 0,
+        padding: '3px 6px',
+        boxSizing: 'border-box',
+        border: '1px solid ' + COLORS.borderStrong,
+        borderRadius: 'var(--dsw-radius-sm, 6px)',
+        background: COLORS.layerTwo,
+        color: COLORS.primary,
+        font: FONTS.small,
+        lineHeight: '18px',
+        minWidth: '180px',
+        minHeight: '54px',
+        resize: 'vertical',
+        opacity: disabled ? 0.55 : 1,
+        outline: state.focused ? '2px solid ' + COLORS.brand : 'none',
+        outlineOffset: '2px',
+      };
+    }
+
     /* -------------------------------------------------------------- usage styles */
 
     /*
@@ -3971,6 +4331,23 @@ window.__ModuleLoader__.load({
       paddingTop: '4px',
     };
 
+    /* One tool's parameter fields, indented under the tool's own row. */
+    const TOOL_PARAMS_STYLE = {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '4px',
+      minWidth: 0,
+      padding: '2px 0 8px 22px',
+    };
+
+    const TOOL_PARAM_ROW_STYLE = {
+      display: 'flex',
+      flexWrap: 'wrap',
+      alignItems: 'center',
+      gap: '4px 8px',
+      minWidth: 0,
+    };
+
     /* ------------------------------------------------------------------ components */
 
     /**
@@ -4129,7 +4506,473 @@ window.__ModuleLoader__.load({
       };
     }
 
+    /**
+     * One parameter control for the Server tools tab, from the tool's JSON schema.
+     * Pure: the caller owns the draft and the raw text of list/JSON fields.
+     */
+    function toolParamControl(t, tool, field, value, raw, busy, onChange, onRawChange) {
+      const ariaLabel = t('tools.paramAria', { name: tool.name, param: field.key });
+      if (field.kind === 'enum') {
+        return h(TierSelect, {
+          value: value === undefined || value === null ? '' : String(value),
+          options: [{ value: '', label: t('tools.param.default') }].concat(
+            field.options.map((option) => ({ value: option, label: option })),
+          ),
+          ariaLabel: ariaLabel,
+          disabled: busy,
+          onChange: (next) => onChange(next === '' ? undefined : next),
+        });
+      }
+      if (field.kind === 'boolean') {
+        return h('input', {
+          type: 'checkbox',
+          checked: value === true,
+          'aria-label': ariaLabel,
+          disabled: busy,
+          onChange: (event) => onChange(event.target.checked ? true : undefined),
+        });
+      }
+      if (field.kind === 'number') {
+        return h('input', {
+          type: 'number',
+          value: value === undefined || value === null ? '' : String(value),
+          min: field.min === null ? undefined : field.min,
+          max: field.max === null ? undefined : field.max,
+          step: field.integer ? 1 : 'any',
+          'aria-label': ariaLabel,
+          disabled: busy,
+          placeholder: t('tools.param.default'),
+          onChange: (event) => {
+            const text = event.target.value;
+            if (text === '') {
+              onChange(undefined);
+              return;
+            }
+            const number = Number(text);
+            if (Number.isFinite(number)) onChange(number);
+          },
+          style: textInputStyle({ focused: false, disabled: busy }),
+        });
+      }
+      if (field.kind === 'list' || field.kind === 'json') {
+        const shared = {
+          value: raw === undefined ? '' : raw,
+          'aria-label': ariaLabel,
+          disabled: busy,
+          placeholder: field.kind === 'list' ? t('tools.param.listPlaceholder') : t('tools.param.jsonPlaceholder'),
+          onChange: (event) => onRawChange(event.target.value),
+        };
+        return field.kind === 'list'
+          ? h('input', Object.assign({ type: 'text' }, shared, { style: textInputStyle({ focused: false, disabled: busy }) }))
+          : h('textarea', Object.assign({ rows: 3 }, shared, { style: textAreaStyle({ focused: false, disabled: busy }) }));
+      }
+      return h('input', {
+        type: 'text',
+        value: toolParamText(value),
+        'aria-label': ariaLabel,
+        disabled: busy,
+        placeholder: t('tools.param.default'),
+        onChange: (event) => onChange(event.target.value === '' ? undefined : event.target.value),
+        style: textInputStyle({ focused: false, disabled: busy }),
+      });
+    }
 
+    /**
+     * The Server tools tab's rows: one per catalog tool, with its default checkbox and
+     * its schema-driven parameter fields. Pure: the panel owns the draft and the raw
+     * text of list/JSON fields, and passes its setters in.
+     */
+    function serverToolsRows(t, view) {
+      const known = isPlainObject(view) ? view : {};
+      const data = isPlainObject(known.data) ? known.data : { catalog: [], catalogError: '' };
+      const draft = isPlainObject(known.draft) ? known.draft : { default: [], parameters: {} };
+      const rawText = isPlainObject(known.rawText) ? known.rawText : {};
+      const busy = known.busy === true;
+      const setDefault = typeof known.setDefault === 'function' ? known.setDefault : () => {};
+      const setParam = typeof known.setParam === 'function' ? known.setParam : () => {};
+      const setRaw = typeof known.setRaw === 'function' ? known.setRaw : () => {};
+      const rows = [];
+      if (data.catalog.length === 0) {
+        rows.push(
+          h(
+            'p',
+            { key: 'empty', style: data.catalogError !== '' ? WARN_HINT_STYLE : HINT_STYLE },
+            data.catalogError !== ''
+              ? t('tools.catalogError', { message: data.catalogError })
+              : t('tools.catalogEmpty'),
+          ),
+        );
+        if (data.catalogError !== '') {
+          rows.push(h('p', { key: 'nokey', style: HINT_STYLE }, t('tools.noKey')));
+        }
+      }
+      for (const tool of data.catalog) {
+        const enabled = draft.default.includes(tool.id);
+        const fields = toolParamFields(tool.parametersSchema);
+        const values = draft.parameters[tool.id] ?? {};
+        const apiBadges = tool.supportedApiFormats.map((format) => t('tools.api.' + format)).join(' \u00b7 ');
+        rows.push(
+          h(
+            'div',
+            { key: tool.id, style: ROW_STYLE },
+            h(
+              'div',
+              { style: ROW_INFO_STYLE },
+              h(
+                'label',
+                { style: USAGE_TOGGLE_STYLE },
+                h('input', {
+                  type: 'checkbox',
+                  checked: enabled,
+                  'aria-label': t('tools.enabledAria', { name: tool.name }),
+                  disabled: busy,
+                  onChange: (event) => setDefault(tool.id, event.target.checked),
+                }),
+                h('span', { style: SUB_LABEL_STYLE }, tool.name),
+              ),
+              tool.summary !== '' ? h('span', { style: HINT_STYLE }, tool.summary) : null,
+              apiBadges !== '' ? h('span', { style: HINT_STYLE }, apiBadges) : null,
+              tool.docsUrl !== ''
+                ? h(
+                    'a',
+                    {
+                      href: tool.docsUrl,
+                      target: '_blank',
+                      rel: 'noreferrer',
+                      style: { color: COLORS.brand, font: FONTS.small },
+                    },
+                    t('tools.docs'),
+                  )
+                : null,
+            ),
+            h('div', { style: ROW_CONTROL_STYLE }),
+          ),
+        );
+        if (fields.length > 0) {
+          rows.push(
+            h(
+              'div',
+              { key: tool.id + ':params', style: TOOL_PARAMS_STYLE },
+              h('span', { style: SUB_LABEL_STYLE }, t('tools.paramsCaption')),
+              fields.map((field) =>
+                h(
+                  'label',
+                  { key: field.key, style: TOOL_PARAM_ROW_STYLE },
+                  h('span', { style: HINT_STYLE }, field.key),
+                  toolParamControl(
+                    t,
+                    tool,
+                    field,
+                    values[field.key],
+                    rawText[tool.id + ':' + field.key],
+                    busy,
+                    (value) => setParam(tool.id, field.key, value),
+                    (text) => setRaw(tool.id, field.key, text),
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+      }
+      return rows;
+    }
+
+    /**
+     * The Server tools tab: the catalog OpenRouter publishes, the profile default set,
+     * and each tool's parameters. The catalog is read from the Host (`/server-tools`),
+     * which reads it from the upstream and caches it; a failed read leaves the saved
+     * preference untouched and says why.
+     */
+    function ServerToolsPanel(props) {
+      const t = props.t;
+      const [state, setState] = React.useState({ status: 'loading', data: null, error: '' });
+      const [draft, setDraft] = React.useState({ default: [], parameters: {} });
+      const [rawText, setRawText] = React.useState({});
+      const [busy, setBusy] = React.useState(false);
+      const [error, setError] = React.useState('');
+      const [notice, setNotice] = React.useState('');
+      const [refreshKey, setRefreshKey] = React.useState(0);
+      const forceRefreshRef = React.useRef(false);
+      const mountedRef = React.useRef(true);
+      const noticeTimerRef = React.useRef(null);
+      const actionRef = React.useRef(null);
+
+      React.useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+          mountedRef.current = false;
+          if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current);
+          if (actionRef.current !== null) {
+            try {
+              actionRef.current.abort();
+            } catch (exception) {
+              /* already settled */
+            }
+            actionRef.current = null;
+          }
+        };
+      }, []);
+
+      const seed = (data) => {
+        const next = normalizeServerToolsDraft({ default: data.default, parameters: data.parameters });
+        setDraft(next);
+        const raw = {};
+        for (const tool of data.catalog) {
+          const fields = toolParamFields(tool.parametersSchema);
+          for (const field of fields) {
+            if (field.kind !== 'list' && field.kind !== 'json') continue;
+            const value = next.parameters[tool.id] === undefined ? undefined : next.parameters[tool.id][field.key];
+            if (field.kind === 'list') {
+              raw[tool.id + ':' + field.key] = Array.isArray(value) ? value.join(', ') : '';
+            } else {
+              raw[tool.id + ':' + field.key] = value === undefined ? '' : JSON.stringify(value, null, 2);
+            }
+          }
+        }
+        setRawText(raw);
+      };
+
+      React.useEffect(() => {
+        const controller = new AbortController();
+        let cancelled = false;
+        const force = forceRefreshRef.current === true;
+        forceRefreshRef.current = false;
+        setState((current) => ({
+          status: current.data === null ? 'loading' : 'ready',
+          data: current.data,
+          error: '',
+        }));
+        void (async () => {
+          try {
+            const response = await fetch(
+              controlUrl('/server-tools') + (force ? '?refresh=1' : ''),
+              {
+                method: 'GET',
+                mode: 'cors',
+                cache: 'no-store',
+                headers: { accept: 'application/json' },
+                signal: controller.signal,
+              },
+            );
+            const payload = await readJsonSafe(response);
+            if (!response.ok) {
+              throw new Error(
+                controlErrorMessage(payload, t('error.http', { status: String(response.status) })),
+              );
+            }
+            const data = normalizeToolsState(payload);
+            if (data === null) throw new Error(t('error.badTargets'));
+            if (cancelled || !mountedRef.current) return;
+            setState({ status: 'ready', data: data, error: '' });
+            seed(data);
+          } catch (exception) {
+            if (cancelled || !mountedRef.current) return;
+            if (exception && exception.name === 'AbortError') return;
+            setState({ status: 'error', data: null, error: errorMessage(t, exception) });
+          }
+        })();
+        return () => {
+          cancelled = true;
+          try {
+            controller.abort();
+          } catch (exception) {
+            /* already settled */
+          }
+        };
+      }, [refreshKey]);
+
+      const refreshCatalog = () => {
+        if (busy) return;
+        forceRefreshRef.current = true;
+        setError('');
+        setRefreshKey((key) => key + 1);
+      };
+
+      const setDefault = (id, enabled) => {
+        setDraft((current) => ({
+          ...current,
+          default: enabled
+            ? current.default.includes(id) ? current.default : current.default.concat(id)
+            : current.default.filter((entry) => entry !== id),
+        }));
+      };
+
+      const setParam = (toolId, key, value) => {
+        setDraft((current) => {
+          const parameters = { ...current.parameters };
+          const toolParams = { ...(parameters[toolId] ?? {}) };
+          if (value === undefined) delete toolParams[key];
+          else toolParams[key] = value;
+          if (Object.keys(toolParams).length === 0) delete parameters[toolId];
+          else parameters[toolId] = toolParams;
+          return { ...current, parameters: parameters };
+        });
+      };
+
+      const setRaw = (toolId, key, text) => {
+        setRawText((current) => ({ ...current, [toolId + ':' + key]: text }));
+      };
+
+      const save = () => {
+        if (busy || state.data === null) return;
+        setError('');
+        setNotice('');
+        const parameters = {};
+        for (const [toolId, values] of Object.entries(draft.parameters)) {
+          const tool = state.data.catalog.find((candidate) => candidate.id === toolId);
+          const fields = tool === undefined ? [] : toolParamFields(tool.parametersSchema);
+          const next = { ...values };
+          for (const field of fields) {
+            if (field.kind !== 'list' && field.kind !== 'json') continue;
+            const raw = rawText[toolId + ':' + field.key];
+            if (raw === undefined) continue;
+            const text = stringValue(raw).trim();
+            if (text === '') {
+              delete next[field.key];
+              continue;
+            }
+            if (field.kind === 'list') {
+              const list = toolParamList(text);
+              if (list.length === 0) delete next[field.key];
+              else next[field.key] = list;
+              continue;
+            }
+            try {
+              next[field.key] = JSON.parse(text);
+            } catch (exception) {
+              setError(t('tools.param.invalidJson', { field: toolId + '.' + field.key }));
+              return;
+            }
+          }
+          if (Object.keys(next).length > 0) parameters[toolId] = next;
+        }
+        const body = { default: draft.default, parameters: parameters };
+        const controller = new AbortController();
+        actionRef.current = controller;
+        setBusy(true);
+        void (async () => {
+          let failure = '';
+          try {
+            const response = await fetch(controlUrl('/server-tools/config'), {
+              method: 'POST',
+              mode: 'cors',
+              cache: 'no-store',
+              headers: {
+                accept: 'application/json',
+                'content-type': 'application/json',
+                'x-oorp-client': CLIENT_HEADER,
+              },
+              body: JSON.stringify(body),
+              signal: controller.signal,
+            });
+            const payload = await readJsonSafe(response);
+            if (!response.ok) {
+              throw new Error(
+                controlErrorMessage(payload, t('error.http', { status: String(response.status) })),
+              );
+            }
+          } catch (exception) {
+            if (exception && exception.name === 'AbortError') return;
+            failure = errorMessage(t, exception);
+          }
+          /* The write reloads the plugin, so the POST's answer can be cut. Re-read the
+             truth, retrying while the listener rebinds: a landed write is a success even
+             when the response never arrived. */
+          let landed = null;
+          for (let attempt = 0; attempt < 6 && landed === null; attempt += 1) {
+            try {
+              const response = await fetch(controlUrl('/server-tools'), {
+                method: 'GET',
+                mode: 'cors',
+                cache: 'no-store',
+                headers: { accept: 'application/json' },
+                signal: controller.signal,
+              });
+              const payload = await readJsonSafe(response);
+              if (response.ok) landed = normalizeToolsState(payload);
+            } catch (exception) {
+              if (exception && exception.name === 'AbortError') break;
+            }
+            if (landed === null) {
+              await new Promise((resolve) => setTimeout(resolve, 500));
+            }
+          }
+          if (!mountedRef.current) return;
+          setBusy(false);
+          if (actionRef.current === controller) actionRef.current = null;
+          if (landed !== null) {
+            setState({ status: 'ready', data: landed, error: '' });
+            seed(landed);
+            const sameDefault = JSON.stringify(landed.default) === JSON.stringify(body.default);
+            const sameParams = JSON.stringify(landed.parameters) === JSON.stringify(parameters);
+            if (sameDefault && sameParams) failure = '';
+          }
+          if (failure !== '') {
+            setError(t('tools.saveFailed', { message: failure }));
+            return;
+          }
+          setNotice(t('tools.noticeSaved'));
+          if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current);
+          noticeTimerRef.current = setTimeout(() => {
+            noticeTimerRef.current = null;
+            if (mountedRef.current) setNotice('');
+          }, NOTICE_MS);
+        })();
+      };
+
+      const data = state.data;
+      const section = (body) =>
+        h(
+          'section',
+          { style: sectionStyle() },
+          h('h4', { style: H4_STYLE }, t('tools.section.caption')),
+          h('p', { style: HINT_STYLE }, t('tools.section.hint')),
+          body,
+        );
+
+      if (data === null) {
+        if (state.status === 'error') {
+          return section(
+            h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 } },
+              h('p', { role: 'alert', style: ALERT_STYLE }, t('tools.catalogError', { message: state.error })),
+              h('div', null, h(ActionButton, { label: t('tools.refresh'), onClick: refreshCatalog })),
+            ),
+          );
+        }
+        return section(h('p', { style: HINT_STYLE }, t('tools.loading')));
+      }
+
+      const rows = serverToolsRows(t, { data: data, draft: draft, rawText: rawText, busy: busy, setDefault: setDefault, setParam: setParam, setRaw: setRaw });
+
+      return section(
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
+          rows,
+          error !== '' ? h('p', { role: 'alert', style: ALERT_STYLE }, error) : null,
+          notice !== '' ? h('p', { role: 'status', 'aria-live': 'polite', style: NOTICE_STYLE }, notice) : null,
+          h(
+            'div',
+            { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', paddingTop: '8px' } },
+            h(ActionButton, {
+              label: busy ? t('tools.saving') : t('tools.save'),
+              ariaLabel: t('tools.save'),
+              disabled: busy,
+              onClick: save,
+            }),
+            h(ActionButton, {
+              label: t('tools.refresh'),
+              ariaLabel: t('tools.refresh'),
+              disabled: busy,
+              onClick: refreshCatalog,
+            }),
+          ),
+        ),
+      );
+    }
 
     /**
      * Which page chrome this seat draws.
@@ -6129,7 +6972,9 @@ window.__ModuleLoader__.load({
       const panelBody =
         activeTab === 'routing'
           ? h('div', { style: SETTINGS_TAB_STACK_STYLE }, renderRoutingDefaults())
-          : activeTab === 'endpoints'
+          : activeTab === 'tools'
+            ? h('div', { style: SETTINGS_TAB_STACK_STYLE }, h(ServerToolsPanel, { t: t }))
+            : activeTab === 'endpoints'
             ? h('div', { style: SETTINGS_TAB_STACK_STYLE }, renderMounts(), renderRoutes())
             : activeTab === 'display'
               ? h('div', { style: SETTINGS_TAB_STACK_STYLE }, renderProviderFacts())
@@ -6982,7 +7827,8 @@ window.__ModuleLoader__.load({
         /* An endpoint outside Standard routing is drawn quiet and says so in the DOM, so a
            stylesheet or a test can see the distinction the ink already draws. */
         if (props.unavailable === true) attrs['data-unavailable'] = 'true';
-      } else attrs['data-preset'] = props.value;
+      } else if (props.kind === 'tools') attrs['data-tool'] = props.value;
+      else attrs['data-preset'] = props.value;
       return h(
         'button',
         attrs,
@@ -7127,6 +7973,10 @@ window.__ModuleLoader__.load({
          confirmed pick and a pending one differ only in which state reads the value, which
          is what keeps the cells and the badge optimistic without a second copy of them. */
       const [pendingProvider, setPendingProvider] = React.useState(null);
+      /* `undefined` is idle; `null` is a pending hand-back to the profile default; an
+         array is a pending set. The Tools pane is multi-select, so the pending value is
+         the whole set rather than one row. */
+      const [pendingTools, setPendingTools] = React.useState(undefined);
       const [error, setError] = React.useState('');
       const [anchor, setAnchor] = React.useState(null);
       /* What the Host reports for this Session: `{ preset, chosen, default }`. `chosen` is
@@ -7140,6 +7990,10 @@ window.__ModuleLoader__.load({
          none. Null is also what an older Host's 404 leaves behind, which is why the Provider
          cell falls back to `Auto` rather than to an error. */
       const [providerState, setProviderState] = React.useState(null);
+      /* `{ catalog, default, parameters, chosen, effective, inherited, catalogError }`, or
+         null before (or instead of) an answer. Null is also what an older Host's 404
+         leaves behind, which is why the Tools cell is absent rather than an error. */
+      const [toolsState, setToolsState] = React.useState(null);
       /* This model's endpoints, or the empty list before (or instead of) an answer — the
          Provider pane still opens and still holds the row that clears a pin. */
       const [providerList, setProviderList] = React.useState(EMPTY_PROVIDER_LIST);
@@ -7160,10 +8014,13 @@ window.__ModuleLoader__.load({
       const tierCellRef = React.useRef(null);
       const precisionCellRef = React.useRef(null);
       const providerCellRef = React.useRef(null);
+      const toolsCellRef = React.useRef(null);
       /* The provider pane's read while it is open, and the model whose list the state holds:
          one read at a time, and a late answer for a model the composer has since left is
          dropped rather than written over the new model's rows. */
       const providerRefreshRef = React.useRef(null);
+      /* The server-tools read while the Tools pane is open. */
+      const toolsRefreshRef = React.useRef(null);
       const providerModelRef = React.useRef('');
       /* Reads are numbered as they start and applied in that order only: the mount read and
          the pane's read can be open at once, and the slower one must not paint over the newer
@@ -7180,7 +8037,7 @@ window.__ModuleLoader__.load({
         if (aliveRef.current) setProviderList(next);
       };
       /* The cell each drilled pane hands its keyboard back to, by pane id. */
-      const cellRefs = { tier: tierCellRef, precision: precisionCellRef, provider: providerCellRef };
+      const cellRefs = { tier: tierCellRef, precision: precisionCellRef, provider: providerCellRef, tools: toolsCellRef };
       /* Where the next render should put the keyboard: the cell that opened the drilled
          pane, or the list of the pane just entered. The model picker works the same way. */
       const pendingFocusRef = React.useRef(null);
@@ -7216,6 +8073,14 @@ window.__ModuleLoader__.load({
             }
             providerRefreshRef.current = null;
           }
+          if (toolsRefreshRef.current !== null) {
+            try {
+              toolsRefreshRef.current.abort();
+            } catch (error) {
+              /* already settled */
+            }
+            toolsRefreshRef.current = null;
+          }
         };
       }, []);
 
@@ -7231,6 +8096,7 @@ window.__ModuleLoader__.load({
         setPendingTier(null);
         setPendingPrecision(null);
         setPendingProvider(null);
+        setPendingTools(undefined);
         setProviderQuery('');
         setError('');
         setAnchor(null);
@@ -7334,6 +8200,43 @@ window.__ModuleLoader__.load({
             if (next !== null && aliveRef.current) setProviderState(next);
           } catch (error) {
             /* No answer leaves the Provider cell on `Auto`: the chip still draws. */
+          }
+        })();
+        return () => {
+          try {
+            controller.abort();
+          } catch (error) {
+            /* already aborted */
+          }
+        };
+      }, [feedState.origin, sessionId]);
+
+      /*
+       * Read this Session's server tools beside its preset, floor and pin. A Host that
+       * predates the route answers 404, which leaves `toolsState` null and the chip
+       * exactly as released (no Tools cell). A failed read is not an error state for the
+       * same reason: the configured tools still ride requests, the menu just cannot show
+       * them.
+       */
+      React.useEffect(() => {
+        const origin = feedState.origin;
+        if (origin === null || typeof sessionId !== 'string' || sessionId === '') {
+          setToolsState(null);
+          return undefined;
+        }
+        const controller = new AbortController();
+        void (async () => {
+          try {
+            const response = await fetch(
+              origin + CONTROL_PREFIX + '/server-tools?session=' + encodeURIComponent(sessionId),
+              { method: 'GET', mode: 'cors', cache: 'no-store', headers: { accept: 'application/json' }, signal: controller.signal },
+            );
+            const payload = await readJsonSafe(response);
+            if (!response.ok) return;
+            const next = normalizeToolsState(payload);
+            if (next !== null && aliveRef.current) setToolsState(next);
+          } catch (error) {
+            /* No answer leaves the Tools cell absent: the chip still draws. */
           }
         })();
         return () => {
@@ -7523,7 +8426,7 @@ window.__ModuleLoader__.load({
 
       const name = stringValue(source.displayName).trim() || providerKey;
       /* One mutation at a time, whichever facet started it: all three write the same Session. */
-      const busy = pendingTier !== null || pendingPrecision !== null || pendingProvider !== null;
+      const busy = pendingTier !== null || pendingPrecision !== null || pendingProvider !== null || pendingTools !== undefined;
       /* `chosen` is the preset this Session picked, empty while it follows the profile
          default; `preset` is what its next request will actually send. */
       const activePreset = tierState === null ? 'none' : tierState.preset;
@@ -7558,6 +8461,16 @@ window.__ModuleLoader__.load({
           ? null
           : providerPinFromList(providerList, pendingProvider);
       const pinnedTag = pinnedProvider === null ? '' : pinnedProvider.tag;
+      /* The server tools the chip displays, read optimistically like the other facets:
+         `pendingTools === undefined` is idle, `null` is a pending hand-back to the
+         profile default, and an array is a pending set. */
+      const shownTools = toolsState === null
+        ? null
+        : pendingTools === undefined
+          ? toolsState
+          : pendingTools === null
+            ? { ...toolsState, chosen: null, effective: toolsState.default, inherited: true }
+            : { ...toolsState, chosen: pendingTools, effective: pendingTools, inherited: false };
       /* Labels only. What each preset actually sends is explained once on the settings
          page; repeating it here would make every open menu a wall of text. */
       const presetLabel = (id) => t('preset.' + id);
@@ -7586,6 +8499,7 @@ window.__ModuleLoader__.load({
         floor: shownFloor,
         provider: pinnedProvider,
         orPreset: orPreset,
+        tools: shownTools,
       });
       const rows = pane === CHIP_PANE_ROOT
         ? []
@@ -7602,6 +8516,11 @@ window.__ModuleLoader__.load({
             providerFacts: providerFacts,
             pinnedTag: pinnedTag,
             query: providerQuery,
+            catalog: shownTools === null ? [] : shownTools.catalog,
+            default: shownTools === null ? [] : shownTools.default,
+            effective: shownTools === null ? [] : shownTools.effective,
+            inherited: shownTools === null ? true : shownTools.inherited,
+            api: source.api,
           });
 
       /* One POST, no provider write: the Host records the choice for this Session and the
@@ -7776,6 +8695,57 @@ window.__ModuleLoader__.load({
            endpoint and unpinning it is not a two-visit round trip. */
       };
 
+      /* The server tools are a set, not a single pick: the Host records the whole set for
+         this Session and the relay merges it into the request's `tools` array. `null` hands
+         the Session back to the profile default; `[]` is an explicit "none". */
+      const postTools = async (tools) => {
+        const payload = await postControl('/server-tools', toolsPostBody(sessionId, tools));
+        const next = normalizeToolsState(payload);
+        if (next === null) throw new Error(t('strip.stalled'));
+        return next;
+      };
+
+      const switchTools = async (value) => {
+        if (busy) return;
+        const current = shownTools === null ? { effective: [], inherited: true } : shownTools;
+        let pending;
+        if (value === '') {
+          if (current.inherited === true) {
+            setError('');
+            return;
+          }
+          pending = null;
+        } else if (value === '__none__') {
+          if (current.inherited !== true && current.effective.length === 0) {
+            setError('');
+            return;
+          }
+          pending = [];
+        } else {
+          const id = stringValue(value).trim();
+          if (!SERVER_TOOL_ID.test(id)) return;
+          pending = current.effective.includes(id)
+            ? current.effective.filter((entry) => entry !== id)
+            : current.effective.concat(id);
+        }
+        setPendingTools(pending);
+        setError('');
+        let next = null;
+        let failure = '';
+        try {
+          next = await postTools(pending);
+        } catch (exception) {
+          failure = unknownOutcomeMessage(t, exception);
+        }
+        if (!aliveRef.current) return;
+        setPendingTools(undefined);
+        if (next === null) {
+          setError(t('tools.error', { message: failure === '' ? t('offline.noReason') : failure }));
+          return;
+        }
+        setToolsState(next);
+      };
+
       /* The focusable items of the pane that is showing: the root cells that are not owned
          by a pin, or the rows. Headings are `role="presentation"`, so they never appear. */
       const paneItems = () => {
@@ -7845,6 +8815,33 @@ window.__ModuleLoader__.load({
         })();
       };
 
+      /* Re-read the catalog and this Session's choice when the Tools pane opens: the
+         catalog is cached by the Host, and a Settings change can land while the composer
+         stays mounted. */
+      const refreshToolsPane = () => {
+        const origin = feedState.origin;
+        if (origin === null || typeof sessionId !== 'string' || sessionId === '') return;
+        if (toolsRefreshRef.current !== null) return;
+        const controller = new AbortController();
+        toolsRefreshRef.current = controller;
+        void (async () => {
+          try {
+            const response = await fetch(
+              origin + CONTROL_PREFIX + '/server-tools?session=' + encodeURIComponent(sessionId),
+              { method: 'GET', mode: 'cors', cache: 'no-store', headers: { accept: 'application/json' }, signal: controller.signal },
+            );
+            const payload = await readJsonSafe(response);
+            if (!response.ok) return;
+            const next = normalizeToolsState(payload);
+            if (next !== null && aliveRef.current) setToolsState(next);
+          } catch (error) {
+            /* keep the rows already on screen */
+          } finally {
+            if (toolsRefreshRef.current === controller) toolsRefreshRef.current = null;
+          }
+        })();
+      };
+
       /** Drill into one list: the next render puts the keyboard on its ticked row. */
       const drill = (next) => {
         /* A cell a pin owns states the endpoint's value and has no list behind it: the
@@ -7860,6 +8857,10 @@ window.__ModuleLoader__.load({
            anything: opening it re-reads them, which is what puts speed facts in a menu left
            open since before the model was first used. */
         if (next === 'provider') refreshProviderPane();
+        /* The catalog is cached by the Host, and a Settings change can land while the
+           composer stays mounted: opening the pane re-reads both the catalog and this
+           Session's choice. */
+        if (next === 'tools') refreshToolsPane();
       };
 
       /** Leave a drilled pane for the root cells, handing the keyboard back to its cell. */
@@ -7877,6 +8878,7 @@ window.__ModuleLoader__.load({
            so a filtered list is never mistaken for the endpoints a model actually has. */
         setProviderQuery('');
         setError('');
+        setPendingTools(undefined);
         if (restoreFocus !== true) return;
         queueMicrotask(() => {
           const node = chipRef.current;
@@ -7920,6 +8922,12 @@ window.__ModuleLoader__.load({
          one deliberate difference from the model picker, which closes on selection. */
       const chooseRow = (row) => {
         const from = pane;
+        /* The Tools pane is multi-select: a toggle keeps the pane open so several tools
+           can be set in one visit, and the row's own tick is the feedback. */
+        if (pane === 'tools') {
+          void switchTools(row.value);
+          return;
+        }
         if (pane === 'precision') void switchPrecision(row.value);
         else if (pane === 'provider') void switchProvider(row.value);
         else void switchTier(row.value);
@@ -7941,6 +8949,7 @@ window.__ModuleLoader__.load({
            out is what makes that true for the outside-press and document-key closes too, which
            never pass through `closeMenu`. */
         setProviderQuery('');
+        setPendingTools(undefined);
         setOpen(true);
       };
 
@@ -7970,7 +8979,7 @@ window.__ModuleLoader__.load({
 
       /* One option kind per pane, so each row is pinned by an attribute of its own facet.
          The endpoint pane is the only one whose list also carries heading rows. */
-      const rowKind = pane === 'precision' ? 'precision' : pane === 'provider' ? 'provider' : 'preset';
+      const rowKind = pane === 'precision' ? 'precision' : pane === 'provider' ? 'provider' : pane === 'tools' ? 'tools' : 'preset';
       const activeRows = rows.map((row) =>
         row.header === true
           ? /* A heading is a label, not an option: no role and no tab stop, so the arrow
@@ -7984,50 +8993,34 @@ window.__ModuleLoader__.load({
               kind: rowKind,
               unavailable: row.unavailable === true,
               selected: row.selected,
-              disabled: busy,
+              disabled: busy || row.disabled === true,
               onClick: () => {
                 chooseRow(row);
               },
             }),
       );
 
-      /* The root pane: three cells, saying what the Session runs on and opening the list
-         behind each. The values are the same ones the trigger badges; a cell the pin owns is
-         disabled, so it states the endpoint's own tier and precision without offering the
-         choice back. */
+      /* The root pane: one cell per facet, saying what the Session runs on and opening
+         the list behind each. The values are the same ones the trigger badges; a cell the
+         pin or an OpenRouter preset owns is disabled, so it states the value without
+         offering the choice back. The Tools cell is present only when the Host answered
+         `/server-tools`, so an older Host keeps the three-cell menu it shipped with. */
       const rootPane = h(
         'div',
         { role: 'menu', 'aria-label': t('chip.menuAria'), style: CHIP_PANE_STYLE },
-        h(ChipCell, {
-          cellRef: tierCellRef,
-          label: cells[0].label,
-          value: cells[0].value,
-          ariaLabel: cells[0].ariaLabel,
-          disabled: cells[0].disabled,
-          onClick: () => {
-            drill('tier');
-          },
-        }),
-        h(ChipCell, {
-          cellRef: precisionCellRef,
-          label: cells[1].label,
-          value: cells[1].value,
-          ariaLabel: cells[1].ariaLabel,
-          disabled: cells[1].disabled,
-          onClick: () => {
-            drill('precision');
-          },
-        }),
-        h(ChipCell, {
-          cellRef: providerCellRef,
-          label: cells[2].label,
-          value: cells[2].value,
-          ariaLabel: cells[2].ariaLabel,
-          disabled: cells[2].disabled,
-          onClick: () => {
-            drill('provider');
-          },
-        }),
+        cells.map((cell) =>
+          h(ChipCell, {
+            key: cell.facet,
+            cellRef: cellRefs[cell.facet],
+            label: cell.label,
+            value: cell.value,
+            ariaLabel: cell.ariaLabel,
+            disabled: cell.disabled,
+            onClick: () => {
+              drill(cell.facet);
+            },
+          }),
+        ),
       );
 
       /* The drilled pane: the listbox the pressed cell names, with the hint that belongs to
@@ -8060,12 +9053,15 @@ window.__ModuleLoader__.load({
           'div',
           {
             role: 'listbox',
+            'aria-multiselectable': pane === 'tools' ? 'true' : undefined,
             'aria-label':
               pane === 'provider'
                 ? t('provider.listAria', { name: name })
                 : pane === 'precision'
                   ? t('precision.listAria', { name: name })
-                  : t('strip.tierAria', { name: name }),
+                  : pane === 'tools'
+                    ? t('tools.listAria', { name: name })
+                    : t('strip.tierAria', { name: name }),
             style: CHIP_LIST_STYLE,
           },
           activeRows,
@@ -8076,7 +9072,9 @@ window.__ModuleLoader__.load({
             ? shownUnknown
               ? h('p', { style: CHIP_HINT_STYLE }, t('precision.unknownAdmitted'))
               : null
-            : h('p', { style: CHIP_HINT_STYLE }, t('preset.hint')),
+            : pane === 'tools'
+              ? h('p', { style: CHIP_HINT_STYLE }, t('tools.hint'))
+              : h('p', { style: CHIP_HINT_STYLE }, t('preset.hint')),
       );
 
       /* Errors sit below whichever pane is showing, so a failed pick is still readable after
@@ -9030,6 +10028,22 @@ window.__ModuleLoader__.load({
         chipPanes: CHIP_PANES,
         precisionFloors: PRECISION_FLOORS,
         precisionWireLevels: PRECISION_WIRE_LEVELS,
+        /* The server-tools facet and the settings tab: the payload reader, the cell
+           text, the pane rows, the schema-driven parameter fields and the panel itself. */
+        normalizeToolsState,
+        normalizeToolDescriptor,
+        toolsCellValue,
+        toolsFacetRows,
+        toolsPostBody,
+        toolApiFormatOf,
+        toolSupportsApi,
+        toolParamFields,
+        toolParamText,
+        toolParamList,
+        normalizeServerToolsDraft,
+        toolParamControl,
+        serverToolsRows,
+        ServerToolsPanel,
         /* Both dictionaries, so a new key cannot land in one language only: the zh one
            must be real Chinese, and a key that is not registered renders its own name. */
         dictionaries: { en: en, zh: zh },

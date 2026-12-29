@@ -109,6 +109,20 @@ const {
   providerPinForModel,
   providerPrecisions,
   providerTiers,
+  normalizeToolsState,
+  normalizeToolDescriptor,
+  toolsCellValue,
+  toolsFacetRows,
+  toolsPostBody,
+  toolApiFormatOf,
+  toolSupportsApi,
+  toolParamFields,
+  toolParamText,
+  toolParamList,
+  normalizeServerToolsDraft,
+  toolParamControl,
+  serverToolsRows,
+  ServerToolsPanel,
 } = module.__test
 
 /**
@@ -863,7 +877,7 @@ test('the root pane is three cells, and a pin owns the pair it overrides', () =>
   })
 
   const cells = chipRootCells(en, view())
-  assert.equal(cells.length, 3, 'Tier, Precision then Provider')
+  assert.equal(cells.length, 3, 'Tier, Precision then Provider when the Host has no /server-tools')
   assert.deepEqual(cells.map((cell) => cell.facet), ['tier', 'precision', 'provider'])
   assert.deepEqual(cells.map((cell) => cell.label), ['Tier', 'Precision', 'Provider'])
   assert.deepEqual(cells.map((cell) => cell.value), ['Cheapest', 'Any', 'Auto'])
@@ -875,9 +889,21 @@ test('the root pane is three cells, and a pin owns the pair it overrides', () =>
   /* Nothing pinned: nothing is disabled, so the released chip still offers both lists. */
   assert.deepEqual(cells.map((cell) => cell.disabled === true), [false, false, false])
   /* The cells drill into exactly the drilled panes, and root is the pane they sit on. */
-  assert.deepEqual(cells.map((cell) => cell.facet), chipPanes.filter((pane) => pane !== chipPaneRoot))
+  assert.deepEqual(cells.map((cell) => cell.facet), chipPanes.filter((pane) => pane !== chipPaneRoot && pane !== 'tools'))
   assert.equal(chipPaneRoot, 'root')
   assert.equal(chipPanes[0], chipPaneRoot, 'root is the pane the popover opens on')
+  /* With a `/server-tools` answer the Tools cell joins the root pane. */
+  const withTools = chipRootCells(en, view({
+    tools: {
+      catalog: [{ id: 'openrouter:web_search', name: 'Web search' }],
+      default: [],
+      effective: ['openrouter:web_search'],
+      inherited: false,
+    },
+  }))
+  assert.equal(withTools.length, 4)
+  assert.deepEqual(withTools.map((cell) => cell.facet), ['tier', 'precision', 'provider', 'tools'])
+  assert.equal(withTools[3].value, 'Web search')
 
   /* The floor half reuses the badge's shorthand, not the row's long label. */
   assert.equal(chipRootCells(en, view({ floor: 'eight-bit-up' }))[1].value, '\u22658-bit')
@@ -1488,8 +1514,8 @@ test('the chip is one trigger over a two-level root-cell menu that drills in', a
      spent a key on the model, and nothing else would ever replace that keyless answer. */
   assert.match(chip, /const refreshProviderPane = \(\) => \{/)
   assert.match(chip, /if \(next === 'provider'\) refreshProviderPane\(\)/)
-  assert.match(chip, /drill\('tier'\)/)
-  assert.match(chip, /drill\('precision'\)/)
+  assert.match(chip, /drill\(cell\.facet\)/)
+  assert.match(chip, /cells\.map\(\(cell\) =>/)
   assert.match(chip, /chipPaneAfterKey\(pane, event\.key/)
   assert.match(chip, /pendingFocusRef\.current = from/, 'back hands focus to the opening cell')
   assert.match(
@@ -1521,15 +1547,13 @@ test('the chip is one trigger over a two-level root-cell menu that drills in', a
   assert.match(chip, /baseModelId\(modelKey\)/)
   assert.match(
     chip,
-    /const busy = pendingTier !== null \|\| pendingPrecision !== null \|\| pendingProvider !== null;/,
+    /const busy = pendingTier !== null \|\| pendingPrecision !== null \|\| pendingProvider !== null \|\| pendingTools !== undefined;/,
   )
   /* A cell a pin owns launches no list, and the render says so in the same place the
      keyboard's `:not([disabled])` walk does. */
   assert.match(chip, /cell !== undefined && cell\.disabled === true/)
-  assert.match(chip, /disabled: cells\[0\]\.disabled/)
-  assert.match(chip, /disabled: cells\[1\]\.disabled/)
-  assert.match(chip, /disabled: cells\[2\]\.disabled/)
-  assert.match(chip, /value: cells\[2\]\.value/, 'the third cell is rendered')
+  assert.match(chip, /disabled: cell\.disabled/)
+  assert.match(chip, /value: cell\.value/, 'every cell is rendered from the same list')
   /* The endpoint pane's headings are labels the arrow keys must not land on. */
   assert.match(chip, /role: 'presentation'/)
 
@@ -2021,4 +2045,197 @@ test('a model carrying an OpenRouter preset makes every routing cell read-only',
     label: 'Preset',
     precision: '\u00b7 setu-flex',
   })
+})
+
+test('normalizeToolsState reads the catalog, the default set and the Session choice', () => {
+  const state = normalizeToolsState({
+    ok: true,
+    catalog: [
+      {
+        id: 'openrouter:web_search',
+        name: 'Web search',
+        summary: 'Search',
+        supportedApiFormats: ['chat-completions', 'bogus'],
+        parametersSchema: { type: 'object', properties: { engine: { type: 'string', enum: ['auto', 'parallel'] } } },
+        docsUrl: 'https://openrouter.ai/docs',
+      },
+      { id: 'not-a-tool', name: 'Nope' },
+      { id: 'openrouter:datetime', name: 'Datetime' },
+    ],
+    default: ['openrouter:web_search', 'bad'],
+    parameters: { 'openrouter:web_search': { engine: 'parallel' }, bad: { x: 1 } },
+    chosen: null,
+    effective: ['openrouter:web_search'],
+    inherited: true,
+    fetchedAt: 123,
+    catalogError: '',
+  })
+  assert.equal(state.catalog.length, 2)
+  assert.deepEqual(state.catalog[0].supportedApiFormats, ['chat-completions'])
+  assert.deepEqual(state.default, ['openrouter:web_search'])
+  assert.deepEqual(state.parameters, { 'openrouter:web_search': { engine: 'parallel' } })
+  assert.equal(state.chosen, null)
+  assert.equal(state.inherited, true)
+  assert.deepEqual(state.effective, ['openrouter:web_search'])
+  assert.equal(state.fetchedAt, 123)
+  assert.equal(normalizeToolsState({ ok: false }), null)
+  assert.equal(normalizeToolsState(null), null)
+})
+
+test('toolsCellValue names the effective set, and toolsFacetRows marks unsupported tools', () => {
+  const state = normalizeToolsState({
+    ok: true,
+    catalog: [
+      { id: 'openrouter:web_search', name: 'Web search', supportedApiFormats: ['chat-completions'] },
+      { id: 'openrouter:datetime', name: 'Datetime', supportedApiFormats: ['chat-completions'] },
+      { id: 'openrouter:shell', name: 'Shell', supportedApiFormats: ['responses'] },
+    ],
+    default: ['openrouter:web_search'],
+    chosen: ['openrouter:web_search', 'openrouter:datetime'],
+    effective: ['openrouter:web_search', 'openrouter:datetime'],
+    inherited: false,
+  })
+  assert.equal(toolsCellValue(en, state), 'Web search +1')
+  assert.equal(toolsCellValue(en, { ...state, effective: [] }), 'Off')
+  assert.equal(toolsCellValue(en, { ...state, effective: ['openrouter:datetime'] }), 'Datetime')
+  assert.equal(toolsCellValue(zh, state), 'Web search 等 1 项')
+
+  const rows = toolsFacetRows(en, {
+    catalog: state.catalog,
+    default: state.default,
+    effective: state.effective,
+    inherited: false,
+    api: 'openai-completions',
+  })
+  assert.equal(rows[0].label, 'Profile default (Web search)')
+  assert.equal(rows[0].selected, false)
+  assert.equal(rows[1].label, 'Off')
+  assert.equal(rows[1].selected, false)
+  const search = rows.find((row) => row.value === 'openrouter:web_search')
+  assert.equal(search.selected, true)
+  assert.equal(search.disabled, false)
+  const shell = rows.find((row) => row.value === 'openrouter:shell')
+  assert.equal(shell.disabled, true)
+  assert.match(shell.hint, /Not supported/)
+})
+
+test('toolsPostBody sends null for inherit and an array for a set', () => {
+  assert.deepEqual(toolsPostBody('s1', null), { session: 's1', tools: null })
+  assert.deepEqual(toolsPostBody('s1', ['openrouter:web_search']), { session: 's1', tools: ['openrouter:web_search'] })
+  assert.deepEqual(toolsPostBody('s1', []), { session: 's1', tools: [] })
+})
+
+test('toolParamFields maps a JSON schema to form controls', () => {
+  const fields = toolParamFields({
+    type: 'object',
+    properties: {
+      engine: { type: 'string', enum: ['auto', 'parallel'] },
+      max_uses: { type: 'integer', minimum: 1, maximum: 10 },
+      forward_transcript: { type: 'boolean' },
+      timezone: { type: 'string' },
+      allowed_domains: { type: 'array', items: { type: 'string' } },
+      reasoning: { type: 'object', properties: { effort: { type: 'string' } } },
+    },
+  })
+  assert.deepEqual(fields.map((field) => [field.key, field.kind]), [
+    ['engine', 'enum'],
+    ['max_uses', 'number'],
+    ['forward_transcript', 'boolean'],
+    ['timezone', 'string'],
+    ['allowed_domains', 'list'],
+    ['reasoning', 'json'],
+  ])
+  assert.deepEqual(fields[0].options, ['auto', 'parallel'])
+  assert.equal(fields[1].min, 1)
+  assert.equal(fields[1].max, 10)
+  assert.equal(fields[1].integer, true)
+  assert.equal(toolParamText(['a', 'b']), 'a, b')
+  assert.deepEqual(toolParamList('a, b ,, c'), ['a', 'b', 'c'])
+})
+
+test('normalizeServerToolsDraft drops bad ids and empty parameter objects', () => {
+  const draft = normalizeServerToolsDraft({
+    default: ['openrouter:web_search', 'bad', 'openrouter:web_search'],
+    parameters: {
+      'openrouter:web_search': { engine: 'parallel' },
+      'openrouter:datetime': {},
+      bad: { x: 1 },
+    },
+  })
+  assert.deepEqual(draft.default, ['openrouter:web_search'])
+  assert.deepEqual(draft.parameters, { 'openrouter:web_search': { engine: 'parallel' } })
+})
+
+test('toolParamControl renders the right control for each schema kind', () => {
+  const tool = { id: 'openrouter:web_search', name: 'Web search' }
+  const enumControl = toolParamControl(en, tool, { key: 'engine', kind: 'enum', options: ['auto', 'parallel'] }, 'parallel', undefined, false, () => {}, () => {})
+  assert.equal(typeof enumControl.type, 'function')
+  assert.equal(enumControl.props.value, 'parallel')
+  assert.deepEqual(enumControl.props.options.map((option) => option.value), ['', 'auto', 'parallel'])
+
+  const boolControl = toolParamControl(en, tool, { key: 'forward_transcript', kind: 'boolean' }, true, undefined, false, () => {}, () => {})
+  assert.equal(boolControl.type, 'input')
+  assert.equal(boolControl.props.type, 'checkbox')
+  assert.equal(boolControl.props.checked, true)
+
+  const numberControl = toolParamControl(en, tool, { key: 'max_uses', kind: 'number', min: 1, max: 10, integer: true }, 3, undefined, false, () => {}, () => {})
+  assert.equal(numberControl.props.type, 'number')
+  assert.equal(numberControl.props.value, '3')
+
+  const listControl = toolParamControl(en, tool, { key: 'allowed_domains', kind: 'list' }, undefined, 'a.com, b.com', false, () => {}, () => {})
+  assert.equal(listControl.props.type, 'text')
+  assert.equal(listControl.props.value, 'a.com, b.com')
+
+  const jsonControl = toolParamControl(en, tool, { key: 'reasoning', kind: 'json' }, undefined, '{"effort":"high"}', false, () => {}, () => {})
+  assert.equal(jsonControl.type, 'textarea')
+  assert.equal(jsonControl.props.value, '{"effort":"high"}')
+})
+
+test('serverToolsRows renders the catalog, the default checkbox and the parameter fields', () => {
+  const state = normalizeToolsState({
+    ok: true,
+    catalog: [
+      {
+        id: 'openrouter:web_search',
+        name: 'Web search',
+        summary: 'Search the web',
+        supportedApiFormats: ['chat-completions'],
+        parametersSchema: {
+          type: 'object',
+          properties: {
+            engine: { type: 'string', enum: ['auto', 'parallel'] },
+            max_uses: { type: 'integer', minimum: 1 },
+          },
+        },
+        docsUrl: 'https://openrouter.ai/docs',
+      },
+    ],
+    default: ['openrouter:web_search'],
+    parameters: { 'openrouter:web_search': { engine: 'parallel' } },
+  })
+  const rows = serverToolsRows(en, {
+    data: state,
+    draft: { default: ['openrouter:web_search'], parameters: { 'openrouter:web_search': { engine: 'parallel' } } },
+    rawText: {},
+    busy: false,
+  })
+  assert.equal(rows.length, 2)
+  const toolRow = rows[0]
+  const checkbox = toolRow.children[0].children[0].children[0]
+  assert.equal(checkbox.props.type, 'checkbox')
+  assert.equal(checkbox.props.checked, true)
+  const params = rows[1]
+  assert.equal(params.children[0].children[0], 'Parameters')
+  assert.equal(params.children[1].length, 2)
+  assert.equal(params.children[1][0].children[0].children[0], 'engine')
+})
+
+test('the Server tools panel renders its loading state and the tab is registered', () => {
+  const panel = ServerToolsPanel({ t: en })
+  assert.equal(panel.type, 'section')
+  assert.equal(panel.children[0].children[0], 'Server tools')
+  assert.equal(panel.children[2].children[0], 'Loading server tools\u2026')
+  assert.equal(settingsTabIds.includes('tools'), true)
+  assert.equal(dictionaries.en['settings.tab.tools'], 'Server tools')
+  assert.equal(dictionaries.zh['settings.tab.tools'], '\u670d\u52a1\u5668\u5de5\u5177')
 })

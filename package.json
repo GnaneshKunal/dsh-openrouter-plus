@@ -1,6 +1,6 @@
 {
   "name": "dsh-openrouter-plus",
-  "version": "0.10.2",
+  "version": "0.11.0",
   "type": "module",
   "description": "OpenRouter routing presets for DeepSeek Harness \u2014 a loopback relay that applies a preset (service_tier, provider.sort or the :floor model variant) and an optional precision floor (provider.quantizations) to each Session at request time, a live status API, and an OpenRouter Plus settings page that points one provider row at the relay and stores a default preset and precision floor.",
   "keywords": [
@@ -16,7 +16,8 @@
     "flex",
     "llm",
     "provider-pinning",
-    "endpoints"
+    "endpoints",
+    "server-tools"
   ],
   "license": "MIT",
   "author": "Gnanesh Kunal",
@@ -57,7 +58,7 @@
   ],
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.js && node --check client.js && node --check lib/proxy.js && node --check lib/metrics.js && node --check lib/config-bridge.js && node --check lib/reasoning.js && node --check lib/models-sync.js && node --check lib/quantization.js && node --check lib/endpoints.js && node --check lib/providers.js && node --check lib/control-client.js && node --check lib/control-origin.js && node --check lib/tui-command.js && node --check lib/tui.js && node --check scripts/tui-smoke.mjs",
+    "check": "node --check index.js && node --check client.js && node --check lib/proxy.js && node --check lib/server-tools.js && node --check lib/metrics.js && node --check lib/config-bridge.js && node --check lib/reasoning.js && node --check lib/models-sync.js && node --check lib/quantization.js && node --check lib/endpoints.js && node --check lib/providers.js && node --check lib/control-client.js && node --check lib/control-origin.js && node --check lib/tui-command.js && node --check lib/tui.js && node --check scripts/tui-smoke.mjs",
     "smoke:tui": "node scripts/tui-smoke.mjs"
   },
   "dsh": {

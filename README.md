@@ -93,6 +93,12 @@ switching never mints a provider, a route or a model list.
   **Route through OpenRouter Plus** checkbox. Tick it and that provider's traffic flows through the
   relay to the endpoint you already gave it; untick it and the endpoint comes back. Your provider
   entry, protocol, key and models are left exactly as they were.
+- **OpenRouter server tools, per Session.** OpenRouter runs tools such as web search, web fetch
+  and datetime itself when a request names them in `tools[]`. The plugin reads the live catalog
+  from the upstream, lists it on Settings → OpenRouter Plus → **Server tools** with each tool's
+  parameters, and adds a **Tools** cell to the composer chip so one Session can turn them on or
+  off without touching the profile. The relay merges the chosen entries into the request's
+  `tools` array beside your own function tools.
 - **A default preset and precision floor for the profile** — the settings page sets what an
   unchosen Session inherits (and explains what every preset sends), plus the precision floor it
   starts on: `Any`, `No four-bit`, `Eight-bit up` or `Full width`, with a checkbox for endpoints
@@ -434,7 +440,7 @@ So the two cheapest presets buy a compressed endpoint *and* switch off the platf
 ordering. That is a legitimate trade; it should just not be a silent one — which is why the precision
 floor exists, and why the settings page says it next to the picker.
 
-### From the composer (the Tier · Precision · Provider chip)
+### From the composer (the Tier · Precision · Provider · Tools chip)
 
 Once a provider row is routed, a compact chip appears in the composer next to the model selector,
 showing the preset the next request will apply — and, once you have chosen one, a precision floor:
@@ -460,6 +466,11 @@ row per facet, each showing its current value and opening its own list when pres
   [Choosing what a row says](#choosing-what-a-row-says). An endpoint whose uptime is reported as zero
   is drawn quiet rather than hidden, because pinning a struggling endpoint by hand is a legitimate
   thing to want.
+- **Tools** — the OpenRouter server tools this Session sends: `Profile default (…)`, `Off`, then
+  one toggle per tool from the live catalog (`Web search`, `Web fetch`, `Datetime`, …). The pane is
+  multi-select and stays open while you toggle; a tool the route's API does not support is disabled
+  with the reason. The cell exists only when the Host answered `/server-tools`, so an older Host
+  keeps the three-cell menu it shipped with.
 
 A pin owns the other two. Pick `deepinfra/fp8/priority` and **Tier** changes to `Priority` and
 **Precision** to `fp8` — both `disabled`, neither reachable from the keyboard — because that
@@ -484,6 +495,49 @@ for new sessions** or point a provider at a pinned mount by hand (`/flex/v1`).
 The chip only appears when the Session's current provider is routed through a mount
 (`/t/<targetId>/…`). Elsewhere the Models-page switch is the control: it is the one that moves the
 provider itself.
+
+## Server tools
+
+OpenRouter can run a set of tools itself during a request — web search, web fetch, datetime,
+image generation, shell, and others — when the request names them in `tools[]` as
+`openrouter:<name>` entries. The plugin makes that a first-class choice without hardcoding the
+catalog:
+
+- **The catalog comes from the upstream.** `GET <upstream>/tools` (with the caller's own
+  `Authorization`, captured from the last relayed request or read from the provider row's
+  `apiKeyEnv`) lists every active tool with its `parameters_schema`. The Host caches it for ten
+  minutes and serves it at `GET /__openrouter-plus/server-tools`. A failed read leaves the saved
+  preference untouched and says why; no key yet is a clear message, not an empty menu.
+- **Settings → OpenRouter Plus → Server tools** shows the catalog. Tick a tool to enable it for a
+  new Session, and fill in any of its parameters from the schema (enums become selects, numbers
+  become number inputs, string lists become comma-separated inputs, objects become JSON
+  textareas). **Save server tools** writes the `serverTools` block on this plugin's own row.
+- **The composer chip's Tools cell** overrides that set for one Session: `Profile default (…)`
+  hands it back, `Off` sends none, and each tool toggles in or out. The choice is memory-only,
+  like the preset, floor and pin.
+- **Subagents inherit the parent's choice.** A subagent is a separate Session with its own id, so
+  the Host walks the parent chain (`parentSession` on the DSH session header) and uses the nearest
+  ancestor's chosen tools when the child has no choice of its own. A child that explicitly chose
+  its own set keeps it; the profile default remains the fallback when no ancestor chose.
+- **The model must call the tool.** OpenRouter server tools are model-callable, not automatic:
+  the model decides when to call them. Ask it to use the server tool explicitly (for example,
+  "use the `openrouter:web_search` server tool; do not use DSH/Parallel search") so it does not
+  read "no web search" as forbidding the server tool too.
+- **The agent is told in context.** When tools are selected for a Session, the Host queues a short
+  note into the live DSH Agent (`agent.inject()`): the selected tools are model-callable server
+  tools run by OpenRouter, not DSH/Parallel search, and "no web search" does not forbid them. A
+  newly created Agent (including a subagent) gets the same note when its effective tools are
+  non-empty; clearing the selection sends a short "no longer selected" notice.
+- **The relay merges, never replaces.** The chosen entries are appended to the request's `tools`
+  array; your own function tools stay byte-identical, and a server tool with the same `type`
+  already in the body is replaced with the configured parameters. A request that names an
+  OpenRouter preset (`@preset/<slug>`) still stands aside for that preset entirely, tools
+  included.
+
+The catalog is OpenRouter's, not this plugin's: when OpenRouter adds a tool or a parameter, the
+settings page and the chip show it after the next catalog read. The `serverTools` config stores
+only ids and parameter values, so an unknown id is dropped on read and refused on a control
+write when the catalog is loaded.
 
 ## Providers: pinning one endpoint
 
@@ -601,6 +655,9 @@ fallback for a composition with no web GUI; the browser half never uses it.
 | `GET /__openrouter-plus/providers?model=<id>` | that model's endpoints — `providers` rows (`tag`, `name`, `tier`, `precision`, prices, uptime, `latency`, `throughput`, `available`) plus `groups` in display order, and `cached`. `latency`/`throughput` are `{ p50, p90 }` or `null` (a keyless read reports none) |
 | `GET /__openrouter-plus/provider?session=<id>&model=<id>` | the endpoint that Session pinned (`{ tag, name, tier, precision }`, or `null`), and whether the model still lists it |
 | `POST /__openrouter-plus/provider` | `{ session, provider, model? }` — pin one endpoint slug; `provider: null` clears it. A slug the model does not list answers `404`. **Memory only** |
+| `GET /__openrouter-plus/server-tools?session=<id>&refresh=1` | the live server-tools catalog, the profile default and parameters, and what that Session would send now (`chosen`, `effective`, `inherited`, `catalogError`) |
+| `POST /__openrouter-plus/server-tools` | `{ session, tools }` — choose this Session's server tools; `tools: null` hands it back to the profile default, `[]` is an explicit none. **Memory only** |
+| `POST /__openrouter-plus/server-tools/config` | `{ default, parameters }` — the profile preference; a config write on the `serverTools` key |
 | `POST /__openrouter-plus/tier/default` | `{ preset }` — the preset an unchosen Session inherits; omit it (or send `none`) to pin nothing |
 | `POST /__openrouter-plus/widget` | `{ enabled: boolean }` — show/hide the sidebar spend card; a config write |
 | `GET /__openrouter-plus/user-tracking` | `{ userTracking: { enabled, id } }` — whether a `user` identifier is sent, and which one |
@@ -665,6 +722,7 @@ curl -s http://127.0.0.1:8791/__openrouter-plus/status | jq .metrics.byTier
 | `targets` | `{}` | extra endpoints served from `/t/<id>/…` mounts: `{ "<id>": { upstream } }`. Written by the switch; edit by hand only if you want one without a provider row |
 | `usageWidget` | `{ enabled: true }` | draw the sidebar spend card. A bare `false` is accepted; hiding the card hides nothing else — the settings page still shows every number |
 | `userTracking` | `{ enabled: false }` | the optional `user` field sent on every relayed request: `{ enabled, id }`. Off by default. `enabled` means "there is an identifier to send" — a row that asks for it with no `id` reads as off and logs a warning at boot, because an empty string is not an identity. Turning it on in Settings → OpenRouter Plus generates `dsh-<32 hex>` and stores it here; a hand-written `id` is used verbatim (for example one registered through OpenRouter's external-users API), and turning the switch off keeps it so a re-enable sends the same value |
+| `serverTools` | `{ default: [], parameters: {} }` | OpenRouter server tools a new Session inherits (`default`: ids such as `openrouter:web_search`) and the `parameters` object each tool is sent with. Written by **Server tools** on the settings page; a Session's composer choice overrides the default for that Session only |
 | `providerFacts` | all `true`, `percentiles: p50`, `sort: default` | which facts an endpoint row states (`precision`, `price`, `uptime`, `throughput`, `latency`), whether speed prints the median alone (`p50`) or with the tail (`p50p90`), and the order the list reads in: `default` (cheapest first), `throughput`, `latency`, `uptime`, `input`, `output`, `cacheRead`. Only an explicit `false` hides a fact, and an unknown sort reads as `default`. Written by **Provider list display** on the settings page; display only — the relay never reads it, and the menu's order is not `provider.sort` |
 
 ## Security model

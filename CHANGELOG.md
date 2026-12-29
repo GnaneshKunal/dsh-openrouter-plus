@@ -5,7 +5,33 @@ Notable changes to `dsh-openrouter-plus`. Format follows
 [SemVer](https://semver.org/), and the project stays below 1.0 while the routing presets and
 the config keys can still change.
 
-## [Unreleased]
+## [0.11.0] — 2026-12-29
+
+### Added
+
+- **OpenRouter server tools, per Session and per profile.** OpenRouter runs tools such as
+  `openrouter:web_search`, `openrouter:web_fetch` and `openrouter:datetime` itself when a request
+  names them in `tools[]`. The Host reads the live catalog from `GET <upstream>/tools` with the
+  caller's own key (cached for ten minutes), and Settings → OpenRouter Plus gains a **Server tools**
+  tab that lists every active tool with the parameters its JSON schema declares. Ticked tools are
+  the profile default; the composer chip gains a **Tools** cell that overrides the set for one
+  Session (`Profile default (…)`, `Off`, or any combination of tools). The relay merges the chosen
+  entries into the request's `tools` array beside the client's own function tools, replacing a
+  same-`type` entry with the configured parameters. A request naming an OpenRouter preset still
+  stands aside for that preset entirely. New config key: `serverTools: { default, parameters }`.
+  New control routes: `GET/POST /__openrouter-plus/server-tools` and
+  `POST /__openrouter-plus/server-tools/config`. New module: `lib/server-tools.js`.
+- **Subagents inherit the parent Session's server tools.** A subagent is a separate Session with
+  its own id, so the Host now walks the parent chain (`parentSession` on the DSH session header)
+  and uses the nearest ancestor's chosen tools when the child has no choice of its own. A child
+  that chose its own set keeps it; the profile default remains the fallback. The Tools pane and
+  the Server tools tab now say the model must call the server tool, and suggest asking for it
+  explicitly instead of saying "no web search".
+- **The agent is told in context when server tools are selected.** The Host queues a short note
+  into the live DSH Agent (`agent.inject()`) on selection changes and on `agent/created` (so a
+  subagent inheriting its parent's tools gets it too). Clearing the selection sends a short
+  "no longer selected" notice. This is a DSH-side context note, separate from the relay's body
+  merge.
 
 ## [0.10.2] — 2026-12-18
 

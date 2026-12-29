@@ -130,6 +130,16 @@
         # upstream, not a silent fallback.
         precisionFloor: any
 
+        # OpenRouter server tools: tools OpenRouter runs itself when a request names
+        # them in `tools[]` (web search, web fetch, datetime, ...). The catalog is read
+        # from the upstream (`GET /api/v1/tools`) by the Host, not stored here.
+        # `default` is the set a Session inherits until it picks its own in the
+        # composer chip; `parameters` is merged into each tool's `parameters` object.
+        # The settings page lists the live catalog and writes this block.
+        serverTools:
+          default: []
+          parameters: {}
+
         # The optional OpenRouter `user` field: a stable identifier this installation
         # sends on every relayed request. Some endpoints carry a data policy that
         # requires a user identity ("Anonymity: Requires user IDs" on the model page);

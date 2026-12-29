@@ -16,7 +16,7 @@
  * keeps a copy only for `curl` and for compositions with no web GUI. That split is
  * what makes Settings → OpenRouter Plus work behind Tailscale.
  */
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 
 import { fetchEndpoints, survives } from './lib/endpoints.js'
 import {
@@ -44,6 +44,14 @@ import { PRECISION_IDS, normalizePrecision, precisionLabel } from './lib/quantiz
 import { normalizeReasoningEfforts } from './lib/reasoning.js'
 import { createAutoRepair } from './lib/auto-repair.js'
 import { readUsageStoreSync, usageStorePath, writeUsageStore, writeUsageStoreSync } from './lib/usage-store.js'
+import {
+  SERVER_TOOL_LIMIT,
+  TOOLS_TTL_MS,
+  fetchToolsCatalog,
+  isServerToolId,
+  normalizeServerTools,
+  toolEntries,
+} from './lib/server-tools.js'
 
 const DEFAULT_ROUTES = {
   '/flex/v1': 'flex',
@@ -123,7 +131,7 @@ const LEGACY_TIER_PRESET = Object.freeze({
 
 /* Kept equal to package.json's version: `/health` reports it and a release commit is the
    one moment this literal and the manifest must agree. */
-const VERSION = '0.10.2'
+const VERSION = '0.11.0'
 
 /**
  * How long a burst of relayed calls is coalesced before the usage snapshot is written.
@@ -154,6 +162,7 @@ const LOOPBACK_HOST = /^(?:127(?:\.\d{1,3}){3}|localhost|\[::1\]|::1)$/i
  *   usageWidget: { enabled: boolean },
  *   userTracking: { enabled: boolean, id: string },
  *   providerFacts: ReturnType<typeof normalizeProviderFacts>,
+ *   serverTools: { default: string[], parameters: Record<string, Record<string, unknown>> },
  * }}
  */
 export function normalizeConfig(raw) {
@@ -217,6 +226,9 @@ export function normalizeConfig(raw) {
     // speed it prints. Display only: the relay never reads this, and a fact that is off
     // is simply not painted, not withheld from the listing.
     providerFacts: normalizeProviderFacts(config.providerFacts),
+    // OpenRouter server tools: which ones a Session inherits, and the parameters each
+    // one is sent with. The catalog itself is read from the upstream, not stored here.
+    serverTools: normalizeServerTools(config.serverTools),
   }
 }
 
@@ -967,6 +979,18 @@ export function apply(ctx, rawConfig) {
   const SESSION_TITLE_TTL_MS = 60000
 
   /**
+   * Resolved parent Session ids, for subagent server-tool inheritance. A subagent's
+   * parent is fixed at creation, so a short TTL is enough to avoid re-reading the
+   * session registry on every request.
+   *
+   * @type {Map<string, { parent: string, at: number }>}
+   */
+  const sessionParents = new Map()
+
+  /** How long a resolved parent link is trusted before the registry is asked again. */
+  const SESSION_PARENT_TTL_MS = 60000
+
+  /**
    * How long `/status` may spend refreshing titles before it answers without them.
    *
    * A title is decoration; the counters are the answer. Resolving one is a Host service
@@ -1447,7 +1471,7 @@ export function apply(ctx, rawConfig) {
    * @param {unknown} session
    * @param {unknown} model  the model the request named, if it named one
    */
-  function recipeForSession(session, model) {
+  async function recipeForSession(session, model) {
     const preset = presetForSession(session)
     const wire = PRESET_WIRE[preset] ?? PRESET_WIRE.none
     const precision = precisionForSession(session)
@@ -1465,6 +1489,7 @@ export function apply(ctx, rawConfig) {
       // looking like nobody asked.
       pin: admittedPin(pin === null ? null : pin.tag, model),
       pinChosen: pin === null ? null : pin.tag,
+      tools: await serverToolEntriesForSession(session),
     }
   }
 
@@ -1612,6 +1637,191 @@ export function apply(ctx, rawConfig) {
         sessionPrecisions.delete(key)
         sessionPrecisionStamp.delete(key)
       }
+    }
+  }
+
+  // ── server tools ─────────────────────────────────────────────────────────
+  // OpenRouter runs a set of tools itself when a request names them in `tools[]`.
+  // The profile's `serverTools.default` is what an unchosen Session inherits; a
+  // Session's own choice is memory-only, like its preset and pin, because a switch
+  // must not reload the plugin mid-conversation.
+
+  /** @type {Map<string, string[]>} */
+  const sessionTools = new Map()
+
+  /** When each choice was made, for bounded eviction. @type {Map<string, number>} */
+  const sessionToolStamp = new Map()
+
+  /** The server tools a Session inherits when it has chosen nothing. */
+  function defaultServerTools() {
+    return [...config.serverTools.default]
+  }
+
+  /**
+   * The parent Session id of a subagent Session, or '' when it has none (or the
+   * Host cannot say). A subagent is a separate Session with its own id, so this
+   * walk is what lets it inherit the server tools the user chose for its parent.
+   *
+   * @param {string} id
+   * @returns {Promise<string>}
+   */
+  async function parentSessionOf(id) {
+    if (typeof id !== 'string' || id === '') return ''
+    const cached = sessionParents.get(id)
+    if (cached !== undefined && Date.now() - cached.at < SESSION_PARENT_TTL_MS) return cached.parent
+    const service = (name) => {
+      try {
+        return typeof ctx.get === 'function' ? (ctx.get(name) ?? ctx[name]) : ctx[name]
+      } catch {
+        return undefined
+      }
+    }
+    const sessions = service('sessions')
+    let parent = ''
+    if (sessions !== undefined && sessions !== null) {
+      let session
+      for (const method of ['get', 'session', 'resolve', 'find', 'read', 'load', 'peek']) {
+        if (typeof sessions[method] !== 'function') continue
+        try {
+          session = await sessions[method](id)
+        } catch {
+          session = undefined
+        }
+        if (session !== undefined && session !== null) break
+      }
+      if ((session === undefined || session === null) && typeof sessions.list === 'function') {
+        try {
+          const rows = await sessions.list()
+          if (Array.isArray(rows)) session = rows.find((row) => (row?.header?.id ?? row?.id) === id)
+        } catch {
+          session = undefined
+        }
+      }
+      if (session !== undefined && session !== null) {
+        const value = session?.header?.parentSession
+          ?? session?.parentSession
+          ?? session?.parentSessionId
+          ?? session?.header?.parentSessionId
+        if (typeof value === 'string') parent = value.trim()
+      }
+    }
+    sessionParents.set(id, { parent, at: Date.now() })
+    if (sessionParents.size > 400) {
+      const oldest = [...sessionParents.entries()].sort((a, b) => a[1].at - b[1].at)
+      for (const [key] of oldest.slice(0, sessionParents.size - 400)) sessionParents.delete(key)
+    }
+    return parent
+  }
+
+  /**
+   * The server tools one Session runs on: its own choice, else the nearest ancestor's
+   * choice (a subagent inherits the parent Session's tools), else the profile default.
+   * `chosen` is null when the Session inherits, and `[]` when it explicitly chose none.
+   *
+   * @param {unknown} session
+   * @returns {Promise<{ chosen: string[] | null, effective: string[], inherited: boolean, source: 'session' | 'parent' | 'default', parent: string | null }>}
+   */
+  async function toolsForSession(session) {
+    const key = typeof session === 'string' ? session.trim() : ''
+    if (key !== '' && sessionTools.has(key)) {
+      const chosen = sessionTools.get(key)
+      return { chosen: [...chosen], effective: [...chosen], inherited: false, source: 'session', parent: null }
+    }
+    /* A subagent is a separate Session with its own id. Walk up the parent chain so it
+       inherits the nearest ancestor's choice instead of falling back to the profile
+       default (which is usually empty). The walk is bounded and cycle-safe. */
+    const seen = new Set()
+    let current = key
+    for (let depth = 0; depth < 8 && current !== ''; depth += 1) {
+      const parent = await parentSessionOf(current)
+      if (parent === '' || seen.has(parent)) break
+      seen.add(parent)
+      if (sessionTools.has(parent)) {
+        const chosen = sessionTools.get(parent)
+        return { chosen: null, effective: [...chosen], inherited: true, source: 'parent', parent }
+      }
+      current = parent
+    }
+    return { chosen: null, effective: defaultServerTools(), inherited: true, source: 'default', parent: null }
+  }
+
+  /**
+   * Record one Session's server-tool choice — or clear it, which hands the Session
+   * back to the profile default. Memory only, like the preset and the pin.
+   *
+   * @param {string} session
+   * @param {string[] | null} ids
+   */
+  function writeSessionTools(session, ids) {
+    if (ids === null) {
+      sessionTools.delete(session)
+      sessionToolStamp.delete(session)
+      return
+    }
+    sessionTools.set(session, [...ids])
+    sessionToolStamp.set(session, Date.now())
+    if (sessionTools.size > SESSION_PRESET_LIMIT) {
+      const ordered = [...sessionToolStamp.entries()].sort((a, b) => a[1] - b[1])
+      for (const [key] of ordered.slice(0, sessionTools.size - SESSION_PRESET_LIMIT)) {
+        sessionTools.delete(key)
+        sessionToolStamp.delete(key)
+      }
+    }
+  }
+
+  /**
+   * The `tools[]` entries one Session's request must carry, with the profile's
+   * parameters for each chosen tool.
+   *
+   * @param {unknown} session
+   */
+  async function serverToolEntriesForSession(session) {
+    const { effective } = await toolsForSession(session)
+    return toolEntries(effective, config.serverTools.parameters)
+  }
+
+  /**
+   * A live Agent for one Session, or null when the Host has no agent registry or the
+   * Session is not live. Used only to deliver a short context note about selected tools.
+   *
+   * @param {string} sessionId
+   * @returns {any | null}
+   */
+  function liveAgentOf(sessionId) {
+    try {
+      const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+      if (agents === undefined || agents === null || typeof agents.get !== 'function') return null
+      const agent = agents.get(sessionId)
+      return agent === undefined ? null : agent
+    } catch {
+      return null
+    }
+  }
+
+  /** The context note injected when OpenRouter server tools are selected. */
+  function serverToolsNote(effective) {
+    const names = effective.map((id) => id.replace(/^openrouter:/, '')).join(', ')
+    return [
+      `OpenRouter server tools selected for this Session: ${names}.`,
+      'If they appear in your tool list, they are model-callable server tools run by OpenRouter, not DSH/Parallel search.',
+      'Call them directly for current information: openrouter:web_search({ "query": "..." }), openrouter:web_fetch({ "url": "..." }).',
+      'Do not treat "no web search" as forbidding them; if the user forbids all search, obey.',
+    ].join(' ')
+  }
+
+  /** Queue one short context note into a live Agent without waking it. */
+  function injectServerToolsNote(agent, text) {
+    if (agent === null || agent === undefined || typeof agent.inject !== 'function') return false
+    try {
+      agent.inject({
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: { kind: 'openrouter-plus' },
+      })
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -1867,6 +2077,15 @@ export function apply(ctx, rawConfig) {
   const providerReads = new Map()
 
   /**
+   * The caller's own `Authorization` value from the last relayed request to this
+   * plugin's upstream. Spent on the server-tools catalog read (which needs a key) and
+   * stored nowhere: the next request replaces it, and a restart forgets it.
+   *
+   * @type {string | null}
+   */
+  let lastAuthorization = null
+
+  /**
    * The in-flight key for one read: the model, and whether the read is authenticated.
    *
    * Serialised as a pair rather than glued together with a separator, so no model id —
@@ -2002,6 +2221,200 @@ export function apply(ctx, rawConfig) {
     const after = cachedProviders(model)
     if (after === null) return { providers: [], fetchedAt: Date.now(), cached: false, error: 'the listing was not readable' }
     return { providers: after.providers, fetchedAt: after.at, cached: false }
+  }
+
+  // ── the server-tools catalog ─────────────────────────────────────────────
+  // `GET <upstream>/tools` is the authoritative list of OpenRouter's server tools
+  // and their parameter schemas. It needs a key, so the Host spends the caller's
+  // own Authorization value — captured from the last relayed request, or read from
+  // the provider row's `apiKeyEnv` when no request has been seen yet — on one read
+  // and stores only the catalog. The catalog is display/config data, never a
+  // request-path dependency: a failed read leaves the configured tools untouched.
+
+  /** @type {{ tools: any[], fetchedAt: number } | null} */
+  let toolsCatalog = null
+
+  /** @type {{ message: string, at: number } | null} */
+  let toolsCatalogError = null
+
+  /** @type {Promise<{ tools: any[], fetchedAt: number | null, error: string | null }> | null} */
+  let toolsCatalogRead = null
+
+  /** How long a failed catalog read is remembered before trying again. */
+  const TOOLS_FAILURE_TTL_MS = 30_000
+
+  /**
+   * The Authorization value to spend on the catalog read: the caller's own key
+   * from the last relayed request, else the key named by a provider row's
+   * `apiKeyEnv`. Nothing is persisted.
+   *
+   * @returns {Promise<string | null>}
+   */
+  async function catalogAuthorization() {
+    if (typeof lastAuthorization === 'string' && lastAuthorization.trim() !== '') return lastAuthorization
+    try {
+      if (!bridge.available()) return null
+      const live = await bridge.targets()
+      /* The DSH credentials service is the authoritative store for a provider row's
+         `apiKeyEnv`; the launch environment is the fallback for compositions without it.
+         The value is spent on the one catalog GET and never stored. */
+      const credentials = (() => {
+        try {
+          return typeof ctx.get === 'function' ? ctx.get('credentials') : undefined
+        } catch {
+          return undefined
+        }
+      })()
+      /* Only a route this relay forwards is a candidate: a provider row on another
+         endpoint carries *that* provider's key, and spending it on OpenRouter's catalog
+         would hand a credential to a host it was never meant for. A relay-backed row
+         whose target points at this upstream is preferred; the rest are fallbacks. */
+      const targets = ownTargets()
+      const candidates = []
+      for (const source of live.sources ?? []) {
+        const targetId = typeof source.targetId === 'string' ? source.targetId.trim() : ''
+        if (targetId === '') continue
+        const envName = typeof source.apiKeyEnv === 'string' ? source.apiKeyEnv.trim() : ''
+        if (envName === '') continue
+        const target = targets[targetId]
+        candidates.push({ envName, matches: target !== undefined && target.upstream === config.upstream })
+      }
+      candidates.sort((a, b) => Number(b.matches) - Number(a.matches))
+      for (const candidate of candidates) {
+        const envName = candidate.envName
+        let value
+        if (credentials !== undefined && credentials !== null && typeof credentials.resolve === 'function') {
+          try {
+            const hit = await credentials.resolve(envName)
+            value = hit !== null && typeof hit === 'object' && typeof hit.value === 'string' ? hit.value : undefined
+          } catch {
+            value = undefined
+          }
+        }
+        if (typeof value !== 'string' || value.trim() === '') {
+          const ambient = process.env[envName]
+          value = typeof ambient === 'string' ? ambient : undefined
+        }
+        if (typeof value !== 'string' || value.trim() === '') continue
+        const trimmed = value.trim()
+        return trimmed.startsWith('Bearer ') ? trimmed : `Bearer ${trimmed}`
+      }
+    } catch {
+      // A profile that cannot be read is the same as no key: the catalog read fails
+      // with its own message and the configured tools still ride requests.
+    }
+    return null
+  }
+
+  /**
+   * Read the server-tools catalog, cached for {@link TOOLS_TTL_MS}. A failed read
+   * is remembered briefly so a chip opened repeatedly does not hammer a dead
+   * endpoint; the last good catalog is kept and returned beside the error.
+   *
+   * @param {{ refresh?: boolean }} [options]
+   * @returns {Promise<{ tools: any[], fetchedAt: number | null, error: string | null }>}
+   */
+  async function readToolsCatalog(options = {}) {
+    const refresh = options.refresh === true
+    const now = Date.now()
+    if (!refresh && toolsCatalog !== null && now - toolsCatalog.fetchedAt < TOOLS_TTL_MS) {
+      return { tools: toolsCatalog.tools, fetchedAt: toolsCatalog.fetchedAt, error: null }
+    }
+    if (!refresh && toolsCatalogError !== null && now - toolsCatalogError.at < TOOLS_FAILURE_TTL_MS) {
+      return {
+        tools: toolsCatalog?.tools ?? [],
+        fetchedAt: toolsCatalog?.fetchedAt ?? null,
+        error: toolsCatalogError.message,
+      }
+    }
+    if (toolsCatalogRead !== null) return toolsCatalogRead
+    toolsCatalogRead = (async () => {
+      try {
+        const authorization = await catalogAuthorization()
+        const result = await fetchToolsCatalog(config.upstream, { authorization })
+        toolsCatalog = { tools: result.tools, fetchedAt: result.fetchedAt }
+        toolsCatalogError = null
+        return { tools: result.tools, fetchedAt: result.fetchedAt, error: null }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        toolsCatalogError = { message, at: Date.now() }
+        log('warn', 'could not read the server-tools catalog', { reason: message })
+        return {
+          tools: toolsCatalog?.tools ?? [],
+          fetchedAt: toolsCatalog?.fetchedAt ?? null,
+          error: message,
+        }
+      } finally {
+        toolsCatalogRead = null
+      }
+    })()
+    return toolsCatalogRead
+  }
+
+  /**
+   * The server-tools answer both the chip and the settings page read.
+   *
+   * @param {string} session
+   * @param {{ tools: any[], fetchedAt: number | null, error: string | null }} catalog
+   */
+  async function serverToolsAnswer(session, catalog) {
+    const state = await toolsForSession(session)
+    return {
+      ok: true,
+      session,
+      catalog: catalog.tools,
+      default: defaultServerTools(),
+      parameters: config.serverTools.parameters,
+      chosen: state.chosen,
+      effective: state.effective,
+      inherited: state.inherited,
+      source: state.source,
+      parent: state.parent,
+      fetchedAt: catalog.fetchedAt,
+      catalogError: catalog.error,
+    }
+  }
+
+  /**
+   * Validate a control body's `tools` list. `null`/absent clears the Session's
+   * choice; an array must name known server tools when the catalog is available.
+   *
+   * @param {unknown} raw
+   * @param {any[]} catalog
+   * @returns {string[] | null}
+   */
+  function toolsInput(raw, catalog) {
+    if (raw === undefined || raw === null) return null
+    if (!Array.isArray(raw)) {
+      throw badRequest('tools must be an array of server tool ids, or null to inherit the profile default')
+    }
+    const known = new Set((Array.isArray(catalog) ? catalog : []).map((tool) => tool.id))
+    const ids = []
+    for (const value of raw) {
+      const id = typeof value === 'string' ? value.trim() : ''
+      if (!isServerToolId(id)) {
+        throw badRequest(`unknown server tool ${JSON.stringify(String(value ?? ''))}`)
+      }
+      if (known.size > 0 && !known.has(id)) {
+        throw badRequest(`unknown server tool ${JSON.stringify(id)}; the upstream catalog does not list it`)
+      }
+      if (!ids.includes(id)) ids.push(id)
+      if (ids.length >= SERVER_TOOL_LIMIT) break
+    }
+    return ids
+  }
+
+  /**
+   * Persist the profile's server-tools preference.
+   *
+   * @param {{ default: string[], parameters: Record<string, Record<string, unknown>> }} next
+   */
+  async function writeServerTools(next) {
+    const { editor, entry, current } = ownRow()
+    await editor.edit(entry, (currentConfig) => ({
+      ...(isPlainObject(currentConfig) ? currentConfig : current),
+      serverTools: next,
+    }))
   }
 
   /**
@@ -2363,7 +2776,7 @@ export function apply(ctx, rawConfig) {
       if (req.method === 'GET') {
         const query = new URL(req.url ?? '/', 'http://relay.invalid').searchParams
         const session = (query.get('session') ?? '').trim()
-        const recipe = recipeForSession(session)
+        const recipe = await recipeForSession(session)
         sendJson(res, 200, {
           ok: true,
           session,
@@ -2399,7 +2812,7 @@ export function apply(ctx, rawConfig) {
       // No config write and no transaction escape: this touches memory only.
       writeSessionPreset(session, preset)
       log('info', 'chose service tier preset for session', { session, preset })
-      const recipe = recipeForSession(session)
+      const recipe = await recipeForSession(session)
       sendJson(res, 200, {
         ok: true,
         session,
@@ -2499,6 +2912,78 @@ export function apply(ctx, rawConfig) {
         precision: precision === null ? null : precisionLabel(precision.floor),
       })
       sendJson(res, 200, answer(session))
+    }),
+
+    /**
+     * The server tools one Session runs on, and the catalog the pickers render.
+     *
+     * `GET ?session=<id>` answers the catalog (read from the upstream, cached), the
+     * profile default, the parameters each tool is sent with, and what this Session
+     * would send right now. `POST { session, tools }` chooses the Session's set;
+     * `tools: null` (or absent) hands it back to the profile default. Memory only,
+     * like `/tier`, `/precision` and `/provider`: a switch must not reload the plugin.
+     */
+    [`${CONTROL_PREFIX}/server-tools`]: controlRoute(async (req, res) => {
+      if (req.method === 'GET') {
+        const query = new URL(req.url ?? '/', 'http://relay.invalid').searchParams
+        const session = (query.get('session') ?? '').trim()
+        const refresh = query.get('refresh') === '1' || query.get('refresh') === 'true'
+        const catalog = await readToolsCatalog({ refresh })
+        sendJson(res, 200, await serverToolsAnswer(session, catalog))
+        return
+      }
+      if (!requireMethod(req, res, 'POST')) return
+      const body = await readJsonBody(req)
+      const session = typeof body.session === 'string' ? body.session.trim() : ''
+      if (!session) {
+        sendJson(res, 400, { error: { message: 'session is required: the Session whose server tools are being set' } })
+        return
+      }
+      if (session.length > 128) {
+        sendJson(res, 400, { error: { message: 'session must be at most 128 characters' } })
+        return
+      }
+      const catalog = await readToolsCatalog()
+      const tools = toolsInput(body.tools, catalog.tools)
+      writeSessionTools(session, tools)
+      log('info', 'chose server tools for session', { session, tools })
+      const answer = await serverToolsAnswer(session, catalog)
+      /* Tell the live Agent about the selection change now, rather than waiting for the
+         next request: the note enters the next admitted step. A cleared selection gets a
+         short notice so the model does not keep reaching for a tool that is gone. */
+      const agent = liveAgentOf(session)
+      if (agent !== null) {
+        if (answer.effective.length > 0) injectServerToolsNote(agent, serverToolsNote(answer.effective))
+        else injectServerToolsNote(agent, 'OpenRouter server tools are no longer selected for this Session.')
+      }
+      sendJson(res, 200, answer)
+    }),
+
+    /**
+     * The profile's server-tools preference: which tools a new Session inherits and
+     * the parameters each is sent with. A config write, so it reloads the plugin like
+     * the other profile preferences.
+     */
+    [`${CONTROL_PREFIX}/server-tools/config`]: controlRoute(async (req, res) => {
+      if (!requireMethod(req, res, 'POST')) return
+      const body = await readJsonBody(req)
+      const raw = body.serverTools !== undefined ? body.serverTools : body
+      const next = normalizeServerTools(raw)
+      const catalog = await readToolsCatalog()
+      if (catalog.tools.length > 0) {
+        const known = new Set(catalog.tools.map((tool) => tool.id))
+        for (const id of next.default) {
+          if (!known.has(id)) {
+            throw badRequest(`unknown server tool ${JSON.stringify(id)}; the upstream catalog does not list it`)
+          }
+        }
+      }
+      await outsideHmrTransaction(ctx, () => writeServerTools(next))
+      log('info', 'saved the server-tools preference', {
+        default: next.default,
+        configured: Object.keys(next.parameters),
+      })
+      sendJson(res, 200, { ok: true, serverTools: next })
     }),
 
     /**
@@ -3112,6 +3597,11 @@ export function apply(ctx, rawConfig) {
          for. A listing is only readable at the configured upstream anyway, so the guard
          costs nothing but the check. */
       if (typeof destination !== 'string' || !destination.startsWith(`${config.upstream}/`)) return
+      // Kept in memory only, for the server-tools catalog read: that endpoint needs a
+      // key, and this is the caller's own, forwarded verbatim for one GET. A fresh key
+      // also clears a remembered catalog failure, so the next open retries immediately.
+      lastAuthorization = authorization
+      toolsCatalogError = null
       const id = baseModelId(model).trim()
       // A model this relay cannot read an OpenRouter listing for — one on another
       // provider's namespace, or no model at all — is simply not warmed.
@@ -3202,6 +3692,27 @@ export function apply(ctx, rawConfig) {
       // A profile that already lost its capability is fixed at startup rather
       // than waiting for the owner's next edit.
       void started.then(() => autoRepair.flush()).catch(() => {})
+    }
+
+    /* Tell a newly created Agent which OpenRouter server tools are selected for its
+       Session. A subagent is created after its parent's choice exists, so it inherits
+       the note too. `inject()` is a context message, not a wake-up: it lands in the
+       next admitted step. */
+    if (typeof ctx.on === 'function') {
+      unwatch.push(
+        ctx.on('agent/created', async ({ agent }) => {
+          try {
+            const sessionId = agent !== null && agent !== undefined && agent.session !== null && agent.session !== undefined
+              ? String(agent.session.id ?? '')
+              : ''
+            if (sessionId === '') return
+            const state = await toolsForSession(sessionId)
+            if (state.effective.length > 0) injectServerToolsNote(agent, serverToolsNote(state.effective))
+          } catch {
+            /* A context note must never fail agent creation. */
+          }
+        }),
+      )
     }
 
     // Warn about routes that only work while this plugin runs, so the owner sees

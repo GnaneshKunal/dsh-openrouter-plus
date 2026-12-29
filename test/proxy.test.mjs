@@ -771,6 +771,40 @@ test('a bare target mount asks the resolver per Session and applies that recipe'
   assert.equal(seen[0].body.model, 'm', 'every other body field survives the rewrite')
 })
 
+test('a Session recipe carries server tools into the upstream body', async () => {
+  /** @type {Array<Record<string, unknown>>} */
+  const seen = []
+  const gateway = await startServer(async (req, res) => {
+    seen.push(JSON.parse((await readRequestBody(req)).toString('utf8')))
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  const { address } = await startRelay(gateway.origin, { '/v1': null }, {
+    resolveTarget: () => ({ upstream: gateway.origin }),
+    resolveSessionRecipe: (session) => ({
+      preset: 'none',
+      serviceTier: null,
+      sort: null,
+      variant: null,
+      tools: session === 'tools'
+        ? [{ type: 'openrouter:web_search', parameters: { engine: 'parallel', max_uses: 3 } }]
+        : [],
+    }),
+  })
+  const send = (session) => fetch(`${address.origin}/t/one/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': session },
+    body: JSON.stringify({ model: 'm', tools: [{ type: 'function', function: { name: 'f' } }] }),
+  })
+  assert.equal((await send('tools')).status, 200)
+  assert.equal((await send('plain')).status, 200)
+  assert.deepEqual(seen[0].tools, [
+    { type: 'function', function: { name: 'f' } },
+    { type: 'openrouter:web_search', parameters: { engine: 'parallel', max_uses: 3 } },
+  ])
+  assert.deepEqual(seen[1].tools, [{ type: 'function', function: { name: 'f' } }], 'no tools selected leaves the body alone')
+})
+
 test('normalizeRecipe() accepts a bare tier and keeps the levers apart', () => {
   assert.deepEqual(normalizeRecipe('flex'), {
     preset: 'flex',
@@ -781,6 +815,7 @@ test('normalizeRecipe() accepts a bare tier and keeps the levers apart', () => {
     quantizations: null,
     pin: null,
     pinChosen: null,
+    tools: [],
   })
   assert.equal(normalizeRecipe(''), null)
   assert.equal(normalizeRecipe(null), null)
@@ -793,6 +828,7 @@ test('normalizeRecipe() accepts a bare tier and keeps the levers apart', () => {
     quantizations: null,
     pin: null,
     pinChosen: null,
+    tools: [],
   })
   assert.deepEqual(normalizeRecipe({ serviceTier: 'PRIORITY' }), {
     preset: null,
@@ -803,6 +839,7 @@ test('normalizeRecipe() accepts a bare tier and keeps the levers apart', () => {
     quantizations: null,
     pin: null,
     pinChosen: null,
+    tools: [],
   })
   assert.deepEqual(normalizeRecipe({ sort: 'throughput', variant: 'floor', preset: 'x' }), {
     preset: 'x',
@@ -813,6 +850,7 @@ test('normalizeRecipe() accepts a bare tier and keeps the levers apart', () => {
     quantizations: null,
     pin: null,
     pinChosen: null,
+    tools: [],
   })
   assert.equal(normalizeRecipe({}), null, 'an empty recipe names nothing, so it is no recipe')
 })
@@ -829,6 +867,7 @@ test('normalizeRecipe() carries the precision floor and its admitted include lis
     quantizations: ['fp8', 'fp16'],
     pin: null,
     pinChosen: null,
+    tools: [],
   })
   // A floor with no admitted list is still a recipe: that is the bypass state.
   assert.deepEqual(normalizeRecipe({ precision: 'full-width' }), {
@@ -840,6 +879,7 @@ test('normalizeRecipe() carries the precision floor and its admitted include lis
     quantizations: null,
     pin: null,
     pinChosen: null,
+    tools: [],
   })
   // Garbage in the list is "no list", never an empty one: an empty include list would
   // mean "no endpoint is eligible", which is a request this relay must never send.
@@ -847,6 +887,57 @@ test('normalizeRecipe() carries the precision floor and its admitted include lis
   assert.equal(normalizeRecipe({ quantizations: ['  '] }), null)
   assert.equal(normalizeRecipe({ quantizations: 'fp8' }), null, 'a bare string is not an include list')
   assert.deepEqual(normalizeRecipe({ quantizations: ['int8'] })?.quantizations, ['int8'])
+})
+
+test('normalizeRecipe() carries server tools and drops malformed entries', () => {
+  const recipe = normalizeRecipe({
+    tools: [
+      { type: 'openrouter:web_search', parameters: { engine: 'parallel', max_uses: 3 } },
+      { type: 'openrouter:datetime' },
+      { type: 'not-a-server-tool' },
+      { type: 'openrouter:web_fetch', parameters: 'nope' },
+      null,
+    ],
+  })
+  assert.deepEqual(recipe?.tools, [
+    { type: 'openrouter:web_search', parameters: { engine: 'parallel', max_uses: 3 } },
+    { type: 'openrouter:datetime' },
+    { type: 'openrouter:web_fetch' },
+  ])
+  assert.equal(normalizeRecipe({ tools: [] }), null, 'no tools is no recipe')
+  assert.equal(normalizeRecipe({ tools: 'nope' }), null)
+})
+
+test('applyRecipe() merges server tools into the body and preserves client tools', () => {
+  const body = {
+    model: 'vendor/model',
+    tools: [
+      { type: 'function', function: { name: 'read_file' } },
+      { type: 'openrouter:web_search', parameters: { engine: 'exa' } },
+    ],
+  }
+  const recipe = normalizeRecipe({
+    tools: [
+      { type: 'openrouter:web_search', parameters: { engine: 'parallel', max_uses: 3 } },
+      { type: 'openrouter:datetime' },
+    ],
+  })
+  assert.equal(applyRecipe(body, recipe), true)
+  assert.deepEqual(body.tools, [
+    { type: 'function', function: { name: 'read_file' } },
+    { type: 'openrouter:web_search', parameters: { engine: 'parallel', max_uses: 3 } },
+    { type: 'openrouter:datetime' },
+  ])
+  assert.equal(applyRecipe(body, recipe), false, 'idempotent')
+})
+
+test('applyRecipe() writes server tools beside a pin and creates the tools array', () => {
+  const body = { model: 'vendor/model' }
+  const recipe = normalizeRecipe({ pin: 'relace/fp4', tools: [{ type: 'openrouter:web_search' }] })
+  assert.equal(applyRecipe(body, recipe), true)
+  assert.deepEqual(body.provider, { only: ['relace/fp4'], allow_fallbacks: false })
+  assert.deepEqual(body.tools, [{ type: 'openrouter:web_search' }])
+  assert.equal(applyRecipe(body, recipe), false, 'idempotent')
 })
 
 test('applyRecipe() merges the quantization include list and never clobbers the caller`s provider block', () => {

@@ -2597,3 +2597,445 @@ test('a Host with no command registry boots, serves, and stays healthy', async (
   assert.equal(status.ok, true)
   assert.equal(status.bound, true, 'and it is bound, not merely loaded')
 })
+
+// ---- server tools ---------------------------------------------------------
+
+test('server tools: catalog, per-Session choice, profile config and relay injection', async (t) => {
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  /** @type {Array<{ url: string, authorization: string | undefined }>} */
+  const catalogReads = []
+  /** @type {Array<Record<string, unknown>>} */
+  const relayed = []
+  const upstream = http.createServer(async (req, res) => {
+    if (req.url === '/v1/tools') {
+      catalogReads.push({ url: req.url, authorization: req.headers.authorization })
+      if (req.headers.authorization !== 'Bearer sk-test') {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'no key' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        data: [
+          {
+            id: 'openrouter:web_search',
+            name: 'Web search',
+            summary: 'Search the web',
+            status: 'active',
+            supported_api_formats: ['chat-completions'],
+            parameters_schema: {
+              type: 'object',
+              properties: {
+                engine: { type: 'string', enum: ['auto', 'parallel'] },
+                max_uses: { type: 'integer', minimum: 1 },
+              },
+            },
+          },
+          {
+            id: 'openrouter:datetime',
+            name: 'Datetime',
+            summary: 'Current time',
+            status: 'active',
+            supported_api_formats: ['chat-completions'],
+            parameters_schema: { type: 'object', properties: { timezone: { type: 'string' } } },
+          },
+        ],
+      }))
+      return
+    }
+    relayed.push(JSON.parse((await readRequestBody(req)).toString('utf8')))
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  process.env.OPENROUTER_TEST_KEY = 'sk-test'
+  const editor = createFakeEditor([
+    ownRow({
+      host: '127.0.0.1',
+      port,
+      upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+      targets: { up: { upstream: `http://127.0.0.1:${upstreamPort}/v1`, tier: null } },
+    }),
+    piAiRow({
+      openrouter: {
+        api: 'openai-completions',
+        apiKeyEnv: 'OPENROUTER_TEST_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/up/v1`,
+        models: [{ id: 'a/b', name: 'A B' }],
+      },
+    }),
+  ])
+  const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  t.after(async () => {
+    delete process.env.OPENROUTER_TEST_KEY
+    await new Promise((resolve) => upstream.close(() => resolve(undefined)))
+    await dispose()
+  })
+  apply(ctx, editor.rows[0].entry.options.config)
+  const origin = `http://127.0.0.1:${port}`
+  await waitFor(async () => {
+    try {
+      return (await fetch(`${origin}/__openrouter-plus/health`)).ok
+    } catch {
+      return false
+    }
+  })
+
+  const toolsUrl = `${origin}/__openrouter-plus/server-tools`
+  const fresh = await (await fetch(`${toolsUrl}?session=s1`)).json()
+  assert.equal(fresh.ok, true)
+  assert.deepEqual(fresh.catalog.map((tool) => tool.id), ['openrouter:web_search', 'openrouter:datetime'])
+  assert.deepEqual(fresh.default, [])
+  assert.deepEqual(fresh.effective, [])
+  assert.equal(fresh.inherited, true)
+  assert.equal(fresh.chosen, null)
+  assert.equal(fresh.catalogError, null)
+  assert.equal(catalogReads.length, 1)
+  assert.equal(catalogReads[0].authorization, 'Bearer sk-test', 'the catalog read spends the provider row key')
+
+  // A second read is cached: no second upstream GET.
+  await fetch(`${toolsUrl}?session=s2`)
+  assert.equal(catalogReads.length, 1)
+
+  // The guard header is required on writes.
+  assert.equal((await fetch(toolsUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session: 's1', tools: ['openrouter:web_search'] }),
+  })).status, 403)
+
+  // A Session's choice is memory only.
+  const chosen = await postJson(toolsUrl, { session: 's1', tools: ['openrouter:web_search'] })
+  assert.equal(chosen.status, 200)
+  const chosenBody = await chosen.json()
+  assert.deepEqual(chosenBody.chosen, ['openrouter:web_search'])
+  assert.deepEqual(chosenBody.effective, ['openrouter:web_search'])
+  assert.equal(chosenBody.inherited, false)
+  assert.equal(editor.writes.length, 0)
+
+  // Unknown ids are refused.
+  assert.equal((await postJson(toolsUrl, { session: 's1', tools: ['openrouter:nope'] })).status, 400)
+  assert.equal((await postJson(toolsUrl, { session: 's1', tools: 'openrouter:web_search' })).status, 400)
+  assert.equal((await postJson(toolsUrl, { tools: ['openrouter:web_search'] })).status, 400)
+
+  // Explicit none is distinct from inheriting.
+  const none = await (await postJson(toolsUrl, { session: 's1', tools: [] })).json()
+  assert.deepEqual(none.chosen, [])
+  assert.deepEqual(none.effective, [])
+  assert.equal(none.inherited, false)
+  const cleared = await (await postJson(toolsUrl, { session: 's1', tools: null })).json()
+  assert.equal(cleared.chosen, null)
+  assert.equal(cleared.inherited, true)
+
+  // The profile preference is one config write.
+  const saved = await postJson(`${toolsUrl}/config`, {
+    default: ['openrouter:web_search'],
+    parameters: { 'openrouter:web_search': { engine: 'parallel', max_uses: 3 } },
+  })
+  assert.equal(saved.status, 200)
+  assert.deepEqual((await saved.json()).serverTools, {
+    default: ['openrouter:web_search'],
+    parameters: { 'openrouter:web_search': { engine: 'parallel', max_uses: 3 } },
+  })
+  assert.equal(editor.writes.length, 1)
+  assert.deepEqual(editor.writes[0].next.serverTools, {
+    default: ['openrouter:web_search'],
+    parameters: { 'openrouter:web_search': { engine: 'parallel', max_uses: 3 } },
+  })
+  // An unknown default id is refused when the catalog is loaded.
+  assert.equal((await postJson(`${toolsUrl}/config`, { default: ['openrouter:nope'] })).status, 400)
+
+  // Reload with the written config: the relay now injects the default tool.
+  await dispose()
+  const reloaded = createFakeContext({ configEditor: editor })
+  t.after(reloaded.dispose)
+  apply(reloaded.ctx, editor.rows[0].entry.options.config)
+  await waitFor(async () => {
+    try {
+      return (await fetch(`${origin}/__openrouter-plus/health`)).ok
+    } catch {
+      return false
+    }
+  })
+  const send = (session) => fetch(`${origin}/t/up/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': session },
+    body: JSON.stringify({ model: 'a/b', tools: [{ type: 'function', function: { name: 'read_file' } }] }),
+  })
+  assert.equal((await send('s1')).status, 200)
+  assert.deepEqual(relayed[0].tools, [
+    { type: 'function', function: { name: 'read_file' } },
+    { type: 'openrouter:web_search', parameters: { engine: 'parallel', max_uses: 3 } },
+  ])
+  // A Session override replaces the default set.
+  assert.equal((await postJson(toolsUrl, { session: 's1', tools: ['openrouter:datetime'] })).status, 200)
+  assert.equal((await send('s1')).status, 200)
+  assert.deepEqual(relayed[1].tools, [
+    { type: 'function', function: { name: 'read_file' } },
+    { type: 'openrouter:datetime' },
+  ])
+})
+
+test('the server-tools catalog resolves a provider row key through the credentials service', async (t) => {
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  /** @type {string | undefined} */
+  let seenAuthorization
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/v1/tools') {
+      seenAuthorization = req.headers.authorization
+      if (req.headers.authorization !== 'Bearer sk-cred') {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        res.end('{}')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ id: 'openrouter:web_search', name: 'Web search', status: 'active' }] }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  const editor = createFakeEditor([
+    ownRow({ host: '127.0.0.1', port, upstream: `http://127.0.0.1:${upstreamPort}/v1` }),
+    piAiRow({
+      routerplus: {
+        api: 'openai-completions',
+        apiKeyEnv: 'ROUTERPLUS_CRED_KEY',
+        baseURL: 'https://api.routerplus.com/v1',
+        models: [],
+      },
+      openrouter: {
+        api: 'openai-completions',
+        apiKeyEnv: 'OPENROUTER_CRED_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/up/v1`,
+        models: [],
+      },
+    }),
+  ])
+  const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  const realGet = ctx.get
+  ctx.get = (name) => (name === 'credentials'
+    ? {
+        resolve: async (ref) => {
+          if (ref === 'OPENROUTER_CRED_KEY') return { value: 'sk-cred' }
+          if (ref === 'ROUTERPLUS_CRED_KEY') return { value: 'sk-wrong' }
+          return undefined
+        },
+      }
+    : realGet(name))
+  t.after(async () => {
+    await new Promise((resolve) => upstream.close(() => resolve(undefined)))
+    await dispose()
+  })
+  apply(ctx, editor.rows[0].entry.options.config)
+  const origin = `http://127.0.0.1:${port}`
+  await waitFor(async () => {
+    try {
+      return (await fetch(`${origin}/__openrouter-plus/health`)).ok
+    } catch {
+      return false
+    }
+  })
+  const answer = await (await fetch(`${origin}/__openrouter-plus/server-tools?session=s1`)).json()
+  assert.equal(answer.ok, true)
+  assert.equal(answer.catalogError, null)
+  assert.deepEqual(answer.catalog.map((tool) => tool.id), ['openrouter:web_search'])
+  assert.equal(seenAuthorization, 'Bearer sk-cred')
+})
+
+test('a subagent inherits the parent Session server tools unless it chose its own', async (t) => {
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  /** @type {Array<Record<string, unknown>>} */
+  const relayed = []
+  const upstream = http.createServer(async (req, res) => {
+    if (req.url === '/v1/tools') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        data: [
+          { id: 'openrouter:web_search', name: 'Web search', status: 'active' },
+          { id: 'openrouter:datetime', name: 'Datetime', status: 'active' },
+        ],
+      }))
+      return
+    }
+    relayed.push(JSON.parse((await readRequestBody(req)).toString('utf8')))
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  process.env.OPENROUTER_INHERIT_KEY = 'sk-inherit'
+  const editor = createFakeEditor([
+    ownRow({
+      host: '127.0.0.1',
+      port,
+      upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+      targets: { up: { upstream: `http://127.0.0.1:${upstreamPort}/v1`, tier: null } },
+    }),
+    piAiRow({
+      openrouter: {
+        api: 'openai-completions',
+        apiKeyEnv: 'OPENROUTER_INHERIT_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/up/v1`,
+        models: [{ id: 'a/b', name: 'A B' }],
+      },
+    }),
+  ])
+  const headers = {
+    'parent-1': { id: 'parent-1' },
+    'child-1': { id: 'child-1', parentSession: 'parent-1' },
+    'grandchild-1': { id: 'grandchild-1', parentSession: 'child-1' },
+    'child-own': { id: 'child-own', parentSession: 'parent-1' },
+  }
+  const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  const realGet = ctx.get
+  ctx.get = (name) => {
+    if (name === 'sessions') {
+      return {
+        get: async (id) => (headers[id] === undefined ? undefined : { header: headers[id] }),
+      }
+    }
+    return realGet(name)
+  }
+  t.after(async () => {
+    delete process.env.OPENROUTER_INHERIT_KEY
+    await new Promise((resolve) => upstream.close(() => resolve(undefined)))
+    await dispose()
+  })
+  apply(ctx, editor.rows[0].entry.options.config)
+  const origin = `http://127.0.0.1:${port}`
+  await waitFor(async () => {
+    try {
+      return (await fetch(`${origin}/__openrouter-plus/health`)).ok
+    } catch {
+      return false
+    }
+  })
+  const toolsUrl = `${origin}/__openrouter-plus/server-tools`
+  const setParent = await postJson(toolsUrl, { session: 'parent-1', tools: ['openrouter:web_search'] })
+  assert.equal(setParent.status, 200)
+
+  const child = await (await fetch(`${toolsUrl}?session=child-1`)).json()
+  assert.deepEqual(child.chosen, null)
+  assert.deepEqual(child.effective, ['openrouter:web_search'])
+  assert.equal(child.inherited, true)
+  assert.equal(child.source, 'parent')
+  assert.equal(child.parent, 'parent-1')
+
+  const grandchild = await (await fetch(`${toolsUrl}?session=grandchild-1`)).json()
+  assert.deepEqual(grandchild.effective, ['openrouter:web_search'])
+  assert.equal(grandchild.source, 'parent')
+  assert.equal(grandchild.parent, 'parent-1')
+
+  const own = await (await postJson(toolsUrl, { session: 'child-own', tools: ['openrouter:datetime'] })).json()
+  assert.deepEqual(own.chosen, ['openrouter:datetime'])
+  assert.deepEqual(own.effective, ['openrouter:datetime'])
+  assert.equal(own.inherited, false)
+  assert.equal(own.source, 'session')
+
+  const send = (session) => fetch(`${origin}/t/up/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': session },
+    body: JSON.stringify({ model: 'a/b', messages: [] }),
+  })
+  assert.equal((await send('child-1')).status, 200)
+  assert.deepEqual(relayed[0].tools, [{ type: 'openrouter:web_search' }])
+  assert.equal((await send('child-own')).status, 200)
+  assert.deepEqual(relayed[1].tools, [{ type: 'openrouter:datetime' }])
+})
+
+test('the plugin tells a live Agent about selected server tools', async (t) => {
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/v1/tools') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        data: [
+          { id: 'openrouter:web_search', name: 'Web search', status: 'active' },
+          { id: 'openrouter:datetime', name: 'Datetime', status: 'active' },
+        ],
+      }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  process.env.OPENROUTER_CONTEXT_KEY = 'sk-context'
+  const editor = createFakeEditor([
+    ownRow({ host: '127.0.0.1', port, upstream: `http://127.0.0.1:${upstreamPort}/v1` }),
+    piAiRow({
+      openrouter: {
+        api: 'openai-completions',
+        apiKeyEnv: 'OPENROUTER_CONTEXT_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/up/v1`,
+        models: [],
+      },
+    }),
+  ])
+  const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  /** @type {Record<string, Array<(payload: any) => any>>} */
+  const handlers = {}
+  ctx.on = (name, handler) => {
+    if (handlers[name] === undefined) handlers[name] = []
+    handlers[name].push(handler)
+    return () => {}
+  }
+  /** @type {Map<string, { session: string, messages: any[] }>} */
+  const agents = new Map()
+  const makeAgent = (session) => {
+    const record = { session, messages: [] }
+    agents.set(session, record)
+    return {
+      session: { id: session },
+      inject: (message) => { record.messages.push(message) },
+    }
+  }
+  makeAgent('s1')
+  const headers = { 's1': { id: 's1' }, 'child-1': { id: 'child-1', parentSession: 's1' } }
+  const realGet = ctx.get
+  ctx.get = (name) => {
+    if (name === 'agents') return { get: (id) => (agents.has(id) ? { session: { id }, inject: (message) => { agents.get(id).messages.push(message) } } : undefined) }
+    if (name === 'sessions') return { get: async (id) => (headers[id] === undefined ? undefined : { header: headers[id] }) }
+    return realGet(name)
+  }
+  t.after(async () => {
+    delete process.env.OPENROUTER_CONTEXT_KEY
+    await new Promise((resolve) => upstream.close(() => resolve(undefined)))
+    await dispose()
+  })
+  apply(ctx, editor.rows[0].entry.options.config)
+  const origin = `http://127.0.0.1:${port}`
+  await waitFor(async () => {
+    try {
+      return (await fetch(`${origin}/__openrouter-plus/health`)).ok
+    } catch {
+      return false
+    }
+  })
+  const toolsUrl = `${origin}/__openrouter-plus/server-tools`
+  assert.equal((await postJson(toolsUrl, { session: 's1', tools: ['openrouter:web_search'] })).status, 200)
+  const first = agents.get('s1').messages
+  assert.equal(first.length, 1)
+  assert.equal(first[0].role, 'user')
+  assert.equal(first[0].source.kind, 'openrouter-plus')
+  assert.match(first[0].content[0].text, /web_search/)
+  assert.match(first[0].content[0].text, /model-callable/)
+
+  // A newly created subagent inherits the parent's tools and gets the note too.
+  const childAgent = makeAgent('child-1')
+  await handlers['agent/created'][0]({ agent: childAgent })
+  const childMessages = agents.get('child-1').messages
+  assert.equal(childMessages.length, 1)
+  assert.match(childMessages[0].content[0].text, /web_search/)
+
+  // Clearing the selection tells the live Agent the tools are gone.
+  assert.equal((await postJson(toolsUrl, { session: 's1', tools: null })).status, 200)
+  const cleared = agents.get('s1').messages
+  assert.equal(cleared.length, 2)
+  assert.match(cleared[1].content[0].text, /no longer selected/)
+})
