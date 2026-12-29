@@ -8385,6 +8385,18 @@ window.__ModuleLoader__.load({
      * `current` already holds the resolved default (provider, model, effort) and its
      * `pending` the in-flight choice.
      */
+    /**
+     * Whether the RouterPlus chip can read Session state from the Host. An empty origin
+     * is the normal same-origin case, so only a missing origin means the control API is
+     * unavailable. A missing Session id has nothing to read.
+     */
+    function routerPlusChipReadable(feedState, isRouterPlus, sessionId) {
+      return isRouterPlus === true
+        && feedState !== null && typeof feedState === 'object'
+        && typeof feedState.origin === 'string'
+        && typeof sessionId === 'string' && sessionId !== '';
+    }
+
     function TierChip(props) {
       const t = props.t;
       const feed = props.feed;
@@ -8566,7 +8578,7 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         setRpState(null);
-        if (!isRouterPlus || !feedState.origin || typeof sessionId !== 'string' || sessionId === '') return undefined;
+        if (!routerPlusChipReadable(feedState, isRouterPlus, sessionId)) return undefined;
         setToolsState(null);
         applyProviderList(EMPTY_PROVIDER_LIST);
         setPromptPrice('');
@@ -10498,6 +10510,7 @@ window.__ModuleLoader__.load({
         providerKindForRoute,
         normalizeRouterPlusRoutingState,
         routerPlusRootCells,
+        routerPlusChipReadable,
         routerPlusRoutingRows,
         routerPlusRoutingBody,
         routerPlusBadgeParts,

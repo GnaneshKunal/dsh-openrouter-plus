@@ -124,7 +124,7 @@ const {
   serverToolsRows,
   ServerToolsPanel,
   TierChip, ProviderRouteStrip, normalizeTargets, providerKindForRoute,
-  normalizeRouterPlusRoutingState, routerPlusRootCells, routerPlusRoutingRows,
+  normalizeRouterPlusRoutingState, routerPlusRootCells, routerPlusChipReadable, routerPlusRoutingRows,
   routerPlusRoutingBody, routerPlusBadgeParts, parseMaxPriceInputs, toolsQuery, toolsConfigBody,
 } = module.__test
 
@@ -2286,6 +2286,14 @@ test('RouterPlus chip and route strip render the provider branch', () => {
   const select = findElement(strip, 'select')
   assert.equal(select.props.value, 'routerplus')
   assert.ok(elementText(strip).includes('Routed via Router Plus. Select routing in the composer.'))
+})
+
+test('the RouterPlus chip reads Session state with an empty same-origin origin', () => {
+  assert.equal(routerPlusChipReadable({ origin: '' }, true, 'session'), true)
+  assert.equal(routerPlusChipReadable({ origin: 'https://relay.local' }, true, 'session'), true)
+  assert.equal(routerPlusChipReadable({ origin: null }, true, 'session'), false)
+  assert.equal(routerPlusChipReadable({ origin: '' }, false, 'session'), false)
+  assert.equal(routerPlusChipReadable({ origin: '' }, true, ''), false)
 })
 
 test('changing an attached route provider posts its existing target identity', async () => {
