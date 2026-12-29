@@ -1,14 +1,15 @@
 {
   "name": "dsh-openrouter-plus",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "type": "module",
-  "description": "OpenRouter routing presets for DeepSeek Harness \u2014 a loopback relay that applies a preset (service_tier, provider.sort or the :floor model variant) and an optional precision floor (provider.quantizations) to each Session at request time, a live status API, and an OpenRouter Plus settings page that points one provider row at the relay and stores a default preset and precision floor.",
+  "description": "OpenRouter and RouterPlus routing for DeepSeek Harness \u2014 a loopback relay that applies per-Session presets, provider pins, precision or price controls, server tools, and live model sync to provider routes, with a settings page and spend telemetry for both providers.",
   "keywords": [
     "deepseek",
     "harness",
     "dsh",
     "dsh-plugin",
     "openrouter",
+    "routerplus",
     "service-tier",
     "provider-sorting",
     "quantization",
@@ -58,7 +59,7 @@
   ],
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.js && node --check client.js && node --check lib/proxy.js && node --check lib/server-tools.js && node --check lib/metrics.js && node --check lib/config-bridge.js && node --check lib/reasoning.js && node --check lib/models-sync.js && node --check lib/quantization.js && node --check lib/endpoints.js && node --check lib/providers.js && node --check lib/control-client.js && node --check lib/control-origin.js && node --check lib/tui-command.js && node --check lib/tui.js && node --check scripts/tui-smoke.mjs",
+    "check": "node --check index.js && node --check client.js && node --check lib/proxy.js && node --check lib/server-tools.js && node --check lib/metrics.js && node --check lib/config-bridge.js && node --check lib/reasoning.js && node --check lib/models-sync.js && node --check lib/quantization.js && node --check lib/endpoints.js && node --check lib/providers.js && node --check lib/routerplus.js && node --check lib/routerplus-tools.js && node --check lib/routerplus-usage.js && node --check lib/control-client.js && node --check lib/control-origin.js && node --check lib/tui-command.js && node --check lib/tui.js && node --check scripts/tui-smoke.mjs",
     "smoke:tui": "node scripts/tui-smoke.mjs"
   },
   "dsh": {

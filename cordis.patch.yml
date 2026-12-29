@@ -1,6 +1,7 @@
 # dsh-openrouter-plus bundle patch.
 #
-# Inserts one Host row: the loopback service-tier relay plus its control API.
+# Inserts one Host row: the loopback router relay plus its control API. The relay
+# serves OpenRouter and RouterPlus targets side by side, selected per target.
 # The relay owns its own loopback listener, because pi-ai dials it from this
 # process and it forwards the caller's key. The control API the settings page
 # reads is NOT on that listener: it is mounted on the DSH web server
@@ -28,6 +29,10 @@
         portFallback: true
 
         # The OpenAI-compatible API the relay forwards to, without a trailing slash.
+        # `provider` picks the adapter for this global upstream. It defaults from the
+        # upstream hostname (openrouter.ai -> openrouter, routerplus.com -> routerplus).
+        # Set it explicitly for a custom gateway. A target mount carries its own provider.
+        # provider: openrouter
         upstream: https://openrouter.ai/api/v1
 
         # Mount path -> pinned service_tier. A `null` tier is a pure passthrough
@@ -88,7 +93,12 @@
         # targets:
         #   acme-gw-9f3a:
         #     upstream: https://api.acme.dev/v1
+        #     provider: openrouter
         #     tier: flex
+        #
+        # `provider` is auto-detected from the hostname when a target is created:
+        # openrouter.ai -> openrouter, routerplus.com -> routerplus. Unknown hosts
+        # default to openrouter; the settings page can switch the target explicitly.
         targets: {}
 
         # The spend card in the sidebar footer, next to Settings. It shows what
@@ -139,6 +149,18 @@
         serverTools:
           default: []
           parameters: {}
+
+        # RouterPlus preferences. The provider kind lives per target (or on `provider`
+        # above for the global upstream); this block holds what an unchosen RouterPlus
+        # Session inherits and the tools its server-tool picker sends. `defaultPreset`
+        # is auto, cheapest, nofallback or strict. `maxPrice` caps prompt and/or
+        # completion in USD per million tokens; null sends no cap.
+        routerplus:
+          defaultPreset: auto
+          maxPrice: null
+          serverTools:
+            default: []
+            parameters: {}
 
         # The optional OpenRouter `user` field: a stable identifier this installation
         # sends on every relayed request. Some endpoints carry a data policy that

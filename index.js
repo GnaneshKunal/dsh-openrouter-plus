@@ -52,6 +52,27 @@ import {
   normalizeServerTools,
   toolEntries,
 } from './lib/server-tools.js'
+import {
+  PROVIDER_IDS,
+  ROUTERPLUS_PRESET_IDS,
+  buildRouterPlusRecipe,
+  detectProvider,
+  fetchRouterPlusCatalog,
+  mergeRouterPlusModels,
+  normalizeMaxPrice,
+  normalizeProvider,
+  normalizeRouterPlusPreset,
+  providerOfTarget,
+  routerPlusProviderGroups,
+  routerPlusProviderRows,
+} from './lib/routerplus.js'
+import {
+  fetchRouterPlusToolsCatalog,
+} from './lib/routerplus-tools.js'
+import {
+  fillFromRouterPlusGeneration,
+  parseRouterPlusUsage,
+} from './lib/routerplus-usage.js'
 
 const DEFAULT_ROUTES = {
   '/flex/v1': 'flex',
@@ -65,6 +86,9 @@ const DEFAULT_ROUTES = {
 }
 
 const DEFAULT_UPSTREAM = 'https://openrouter.ai/api/v1'
+
+/** The provider kind every existing config keeps when it names none. */
+const DEFAULT_PROVIDER = 'openrouter'
 
 /** Tier names an explicit `/t/<id>/<tier>/v1` mount may still pin. */
 const KNOWN_TIERS = ['auto', 'default', 'flex', 'scale', 'priority', 'fast', 'ultrafast']
@@ -131,7 +155,7 @@ const LEGACY_TIER_PRESET = Object.freeze({
 
 /* Kept equal to package.json's version: `/health` reports it and a release commit is the
    one moment this literal and the manifest must agree. */
-const VERSION = '0.11.0'
+const VERSION = '0.12.0'
 
 /**
  * How long a burst of relayed calls is coalesced before the usage snapshot is written.
@@ -151,7 +175,7 @@ const LOOPBACK_HOST = /^(?:127(?:\.\d{1,3}){3}|localhost|\[::1\]|::1)$/i
  * @param {Record<string, unknown>} [raw] the Loader row config
  * @returns {{
  *   enabled: boolean, host: string, port: number, portFallback: boolean,
- *   upstream: string, routes: Record<string, string|null>, upstreamTimeoutMs: number,
+ *   provider: 'openrouter'|'routerplus', upstream: string, routes: Record<string, string|null>, upstreamTimeoutMs: number,
  *   controlDiagnostics: boolean,
  *   generationLookup: boolean,
  *   autoRepairReasoning: boolean, defaultPreset: string|null,
@@ -163,6 +187,7 @@ const LOOPBACK_HOST = /^(?:127(?:\.\d{1,3}){3}|localhost|\[::1\]|::1)$/i
  *   userTracking: { enabled: boolean, id: string },
  *   providerFacts: ReturnType<typeof normalizeProviderFacts>,
  *   serverTools: { default: string[], parameters: Record<string, Record<string, unknown>> },
+ *   routerplus: { defaultPreset: string, maxPrice: object|null, serverTools: { default: string[], parameters: Record<string, Record<string, unknown>> } },
  * }}
  */
 export function normalizeConfig(raw) {
@@ -177,6 +202,7 @@ export function normalizeConfig(raw) {
     host: typeof config.host === 'string' && config.host.trim() ? config.host.trim() : '127.0.0.1',
     port: Number.isInteger(config.port) && config.port > 0 && config.port < 65536 ? config.port : 8791,
     portFallback: config.portFallback !== false,
+    provider: normalizeProvider(config.provider, detectProvider(upstream) ?? DEFAULT_PROVIDER),
     upstream,
     routes: normalizeRoutes(config.routes),
     upstreamTimeoutMs: Number.isFinite(config.upstreamTimeoutMs) && config.upstreamTimeoutMs > 0
@@ -228,7 +254,25 @@ export function normalizeConfig(raw) {
     providerFacts: normalizeProviderFacts(config.providerFacts),
     // OpenRouter server tools: which ones a Session inherits, and the parameters each
     // one is sent with. The catalog itself is read from the upstream, not stored here.
-    serverTools: normalizeServerTools(config.serverTools),
+    serverTools: normalizeServerTools(config.serverTools, 'openrouter'),
+    // RouterPlus preferences. The provider kind is stored per target; this block is
+    // the profile default for an unchosen RouterPlus Session and its tool settings.
+    routerplus: normalizeRouterPlusConfig(config.routerplus),
+  }
+}
+
+/**
+ * Normalise the RouterPlus preference block. Unknown keys are dropped, and an absent
+ * preset means `auto`, which sends no routing controls at all.
+ *
+ * @param {unknown} raw
+ */
+export function normalizeRouterPlusConfig(raw) {
+  const source = isPlainObject(raw) ? raw : {}
+  return {
+    defaultPreset: normalizeRouterPlusPreset(source.defaultPreset),
+    maxPrice: normalizeMaxPrice(source.maxPrice),
+    serverTools: normalizeServerTools(source.serverTools, 'routerplus'),
   }
 }
 
@@ -527,7 +571,7 @@ function targetUrl(value) {
 }
 
 /**
- * Normalise the target table: `{ id: { upstream, tier } }`.
+ * Normalise the target table: `{ id: { upstream, tier, provider } }`.
  *
  * A target is one HTTP endpoint behind a relay mount: `upstream` is where the
  * relay forwards, `tier` is the `service_tier` it pins (`null` = pure passthrough,
@@ -537,21 +581,24 @@ function targetUrl(value) {
  * guessed at.
  *
  * @param {unknown} raw
- * @returns {Record<string, { upstream: string, tier: string | null }>}
+ * @returns {Record<string, { upstream: string, tier: string | null, provider: 'openrouter'|'routerplus' }>}
  */
 export function normalizeTargets(raw) {
   if (!isPlainObject(raw)) return {}
-  /** @type {Record<string, { upstream: string, tier: string | null }>} */
+  /** @type {Record<string, { upstream: string, tier: string | null, provider: 'openrouter'|'routerplus' }>} */
   const out = {}
   for (const [rawId, value] of Object.entries(raw)) {
     const id = targetId(rawId)
     if (!id || !isPlainObject(value)) continue
     const upstream = targetUrl(value.upstream)
     if (!upstream) continue
-    const tier = typeof value.tier === 'string' && KNOWN_TIERS.includes(value.tier.trim().toLowerCase())
+    // An existing target without a provider keeps the legacy OpenRouter meaning.
+    // Hostname detection runs when a new target is registered, not on upgrade.
+    const provider = normalizeProvider(value.provider, DEFAULT_PROVIDER)
+    const tier = provider !== 'routerplus' && typeof value.tier === 'string' && KNOWN_TIERS.includes(value.tier.trim().toLowerCase())
       ? value.tier.trim().toLowerCase()
       : null
-    out[id] = { upstream, tier }
+    out[id] = { upstream, tier, provider }
   }
   return out
 }
@@ -1222,7 +1269,15 @@ export function apply(ctx, rawConfig) {
     const target = id ? config.targets[id] : undefined
     if (!target) return null
     if (target.upstream.startsWith(currentOrigin())) return null
-    return { upstream: target.upstream, tier: target.tier }
+    return { upstream: target.upstream, tier: target.tier, provider: providerOfTarget(target) }
+  }
+
+  /** The provider kind a live provider-row source forwards to. */
+  function providerForSource(source) {
+    const id = typeof source?.targetId === 'string' ? targetId(source.targetId) : null
+    const target = id ? ownTargets()[id] : undefined
+    if (target) return providerOfTarget(target)
+    return detectProvider(source?.baseURL) ?? DEFAULT_PROVIDER
   }
 
   /**
@@ -1318,6 +1373,28 @@ export function apply(ctx, rawConfig) {
 
   /** When each pin was chosen, for bounded eviction. @type {Map<string, number>} */
   const sessionPinStamp = new Map()
+
+  /**
+   * RouterPlus runtime choices. The OpenRouter maps above stay unchanged; these maps
+   * keep RouterPlus routing presets, provider pins and server tools apart so a switch
+   * on one provider cannot leak into the other.
+   *
+   * @type {Map<string, { preset?: string, pin?: { tag: string, name: string }|null, maxPrice?: object|null }>}
+   */
+  const routerPlusSessionStates = new Map()
+
+  /** The RouterPlus preference block this process last wrote, until the reload lands. */
+  /** @type {ReturnType<typeof normalizeRouterPlusConfig> | null} */
+  let writtenRouterPlusConfig = null
+
+  /** When each RouterPlus choice was made. @type {Map<string, number>} */
+  const routerPlusSessionStamp = new Map()
+
+  /** @type {Map<string, string[]>} */
+  const routerPlusSessionTools = new Map()
+
+  /** @type {Map<string, number>} */
+  const routerPlusToolStamp = new Map()
 
   /** The preset a Session runs on when it has chosen nothing. */
   function defaultPreset() {
@@ -1471,7 +1548,8 @@ export function apply(ctx, rawConfig) {
    * @param {unknown} session
    * @param {unknown} model  the model the request named, if it named one
    */
-  async function recipeForSession(session, model) {
+  async function recipeForSession(session, model, provider = DEFAULT_PROVIDER) {
+    if (provider === 'routerplus') return routerPlusRecipeForSession(session, model)
     const preset = presetForSession(session)
     const wire = PRESET_WIRE[preset] ?? PRESET_WIRE.none
     const precision = precisionForSession(session)
@@ -1491,6 +1569,99 @@ export function apply(ctx, rawConfig) {
       pinChosen: pin === null ? null : pin.tag,
       tools: await serverToolEntriesForSession(session),
     }
+  }
+
+  /** The RouterPlus profile defaults an unchosen Session inherits. */
+  function defaultRouterPlusState() {
+    const current = currentRouterPlusConfig()
+    return {
+      preset: current.defaultPreset,
+      maxPrice: current.maxPrice ? { ...current.maxPrice } : null,
+    }
+  }
+
+  /** The RouterPlus preference block as it is on disk, with the boot copy as fallback. */
+  function currentRouterPlusConfig() {
+    return writtenRouterPlusConfig ?? config.routerplus
+  }
+
+  /**
+   * The RouterPlus routing state of one Session: its own choice over the profile default.
+   * A stored `null` is an explicit clear and must win over the profile default.
+   *
+   * @param {unknown} session
+   */
+  function routerPlusSessionState(session) {
+    const key = typeof session === 'string' ? session.trim() : ''
+    const chosen = key !== '' ? routerPlusSessionStates.get(key) : undefined
+    const base = defaultRouterPlusState()
+    return {
+      chosen: chosen ? { ...chosen } : null,
+      preset: chosen !== undefined && Object.hasOwn(chosen, 'preset') ? chosen.preset : base.preset,
+      pin: chosen !== undefined && Object.hasOwn(chosen, 'pin') ? chosen.pin ?? null : null,
+      maxPrice: chosen !== undefined && Object.hasOwn(chosen, 'maxPrice') ? chosen.maxPrice ?? null : base.maxPrice,
+    }
+  }
+
+  /**
+   * Record a RouterPlus Session choice. Memory only, like the OpenRouter choices.
+   * Each patch key is optional; an explicit `null` clears that key back to the default.
+   *
+   * @param {string} session
+   * @param {{ preset?: string|null, pin?: { tag: string, name: string }|null, maxPrice?: object|null }} patch
+   */
+  function writeRouterPlusSessionState(session, patch) {
+    const key = typeof session === 'string' ? session.trim() : ''
+    if (key === '') return
+    const next = { ...(routerPlusSessionStates.get(key) ?? {}) }
+    for (const name of ['preset', 'pin', 'maxPrice']) {
+      if (!Object.hasOwn(patch, name)) continue
+      const value = patch[name]
+      if (name === 'preset' || name === 'pin') {
+        if (value === null || value === undefined) delete next[name]
+        else if (name === 'pin') next[name] = { tag: value.tag, name: value.name }
+        else next[name] = value
+      } else if (value === null || value === undefined) next[name] = null
+      else next[name] = { ...value }
+    }
+    routerPlusSessionStates.set(key, next)
+    routerPlusSessionStamp.set(key, Date.now())
+    if (routerPlusSessionStates.size > SESSION_PRESET_LIMIT) {
+      const ordered = [...routerPlusSessionStamp.entries()].sort((a, b) => a[1] - b[1])
+      for (const [id] of ordered.slice(0, routerPlusSessionStates.size - SESSION_PRESET_LIMIT)) {
+        routerPlusSessionStates.delete(id)
+        routerPlusSessionStamp.delete(id)
+      }
+    }
+  }
+
+  /**
+   * The RouterPlus recipe one Session's request carries. A pin is admitted only when a
+   * cached public catalog knows the model and no longer lists that provider; otherwise
+   * the pin rides through and RouterPlus gives its own 404/400 with a route hint.
+   *
+   * @param {unknown} session
+   * @param {unknown} model
+   */
+  async function routerPlusRecipeForSession(session, model) {
+    const state = routerPlusSessionState(session)
+    let pin = state.pin?.tag ?? null
+    const chosen = pin
+    if (pin !== null) {
+      const catalog = routerPlusCatalogSnapshot()
+      if (catalog !== null && typeof model === 'string') {
+        const row = routerPlusCatalogModel(catalog, model)
+        if (row !== undefined) {
+          const offered = ROUTERPLUS_BYOK_LABELS.has(pin)
+            || routerPlusProviderRows(row).some((provider) => provider.tag === pin)
+          if (!offered) pin = null
+        }
+      }
+    }
+    const recipe = buildRouterPlusRecipe({ preset: state.preset, pin, maxPrice: state.maxPrice })
+    recipe.pinChosen = chosen
+    recipe.tools = await serverToolEntriesForSession(session, 'routerplus')
+    return recipe
   }
 
   /**
@@ -1652,9 +1823,24 @@ export function apply(ctx, rawConfig) {
   /** When each choice was made, for bounded eviction. @type {Map<string, number>} */
   const sessionToolStamp = new Map()
 
+  /** The tool settings block for one provider. */
+  function serverToolsConfig(provider = DEFAULT_PROVIDER) {
+    return provider === 'routerplus' ? currentRouterPlusConfig().serverTools : config.serverTools
+  }
+
   /** The server tools a Session inherits when it has chosen nothing. */
-  function defaultServerTools() {
-    return [...config.serverTools.default]
+  function defaultServerTools(provider = DEFAULT_PROVIDER) {
+    return [...serverToolsConfig(provider).default]
+  }
+
+  /** The per-provider Session choice table. */
+  function sessionToolsMap(provider = DEFAULT_PROVIDER) {
+    return provider === 'routerplus' ? routerPlusSessionTools : sessionTools
+  }
+
+  /** The per-provider Session choice timestamp table. */
+  function sessionToolsStampMap(provider = DEFAULT_PROVIDER) {
+    return provider === 'routerplus' ? routerPlusToolStamp : sessionToolStamp
   }
 
   /**
@@ -1721,10 +1907,11 @@ export function apply(ctx, rawConfig) {
    * @param {unknown} session
    * @returns {Promise<{ chosen: string[] | null, effective: string[], inherited: boolean, source: 'session' | 'parent' | 'default', parent: string | null }>}
    */
-  async function toolsForSession(session) {
+  async function toolsForSession(session, provider = DEFAULT_PROVIDER) {
     const key = typeof session === 'string' ? session.trim() : ''
-    if (key !== '' && sessionTools.has(key)) {
-      const chosen = sessionTools.get(key)
+    const choices = sessionToolsMap(provider)
+    if (key !== '' && choices.has(key)) {
+      const chosen = choices.get(key)
       return { chosen: [...chosen], effective: [...chosen], inherited: false, source: 'session', parent: null }
     }
     /* A subagent is a separate Session with its own id. Walk up the parent chain so it
@@ -1736,13 +1923,13 @@ export function apply(ctx, rawConfig) {
       const parent = await parentSessionOf(current)
       if (parent === '' || seen.has(parent)) break
       seen.add(parent)
-      if (sessionTools.has(parent)) {
-        const chosen = sessionTools.get(parent)
+      if (choices.has(parent)) {
+        const chosen = choices.get(parent)
         return { chosen: null, effective: [...chosen], inherited: true, source: 'parent', parent }
       }
       current = parent
     }
-    return { chosen: null, effective: defaultServerTools(), inherited: true, source: 'default', parent: null }
+    return { chosen: null, effective: defaultServerTools(provider), inherited: true, source: 'default', parent: null }
   }
 
   /**
@@ -1752,19 +1939,21 @@ export function apply(ctx, rawConfig) {
    * @param {string} session
    * @param {string[] | null} ids
    */
-  function writeSessionTools(session, ids) {
+  function writeSessionTools(session, ids, provider = DEFAULT_PROVIDER) {
+    const choices = sessionToolsMap(provider)
+    const stamps = sessionToolsStampMap(provider)
     if (ids === null) {
-      sessionTools.delete(session)
-      sessionToolStamp.delete(session)
+      choices.delete(session)
+      stamps.delete(session)
       return
     }
-    sessionTools.set(session, [...ids])
-    sessionToolStamp.set(session, Date.now())
-    if (sessionTools.size > SESSION_PRESET_LIMIT) {
-      const ordered = [...sessionToolStamp.entries()].sort((a, b) => a[1] - b[1])
-      for (const [key] of ordered.slice(0, sessionTools.size - SESSION_PRESET_LIMIT)) {
-        sessionTools.delete(key)
-        sessionToolStamp.delete(key)
+    choices.set(session, [...ids])
+    stamps.set(session, Date.now())
+    if (choices.size > SESSION_PRESET_LIMIT) {
+      const ordered = [...stamps.entries()].sort((a, b) => a[1] - b[1])
+      for (const [key] of ordered.slice(0, choices.size - SESSION_PRESET_LIMIT)) {
+        choices.delete(key)
+        stamps.delete(key)
       }
     }
   }
@@ -1775,9 +1964,9 @@ export function apply(ctx, rawConfig) {
    *
    * @param {unknown} session
    */
-  async function serverToolEntriesForSession(session) {
-    const { effective } = await toolsForSession(session)
-    return toolEntries(effective, config.serverTools.parameters)
+  async function serverToolEntriesForSession(session, provider = DEFAULT_PROVIDER) {
+    const { effective } = await toolsForSession(session, provider)
+    return toolEntries(effective, serverToolsConfig(provider).parameters, provider)
   }
 
   /**
@@ -1798,8 +1987,18 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  /** The context note injected when OpenRouter server tools are selected. */
-  function serverToolsNote(effective) {
+  /** The context note injected when server tools are selected. */
+  function serverToolsNote(effective, provider = DEFAULT_PROVIDER) {
+    if (provider === 'routerplus') {
+      const names = effective.join(', ')
+      const functions = effective.map((id) => id.replace(':', '_')).join(', ')
+      return [
+        `RouterPlus server tools selected for this Session: ${names}.`,
+        'If they appear in your tool list, they are model-callable server tools run by RouterPlus, not DSH/Parallel MCP tools.',
+        `Call them directly for current information. Their model-visible function names are ${functions}.`,
+        'Do not treat "no web search" as forbidding them; if the user forbids all search, obey.',
+      ].join(' ')
+    }
     const names = effective.map((id) => id.replace(/^openrouter:/, '')).join(', ')
     return [
       `OpenRouter server tools selected for this Session: ${names}.`,
@@ -2077,13 +2276,56 @@ export function apply(ctx, rawConfig) {
   const providerReads = new Map()
 
   /**
-   * The caller's own `Authorization` value from the last relayed request to this
-   * plugin's upstream. Spent on the server-tools catalog read (which needs a key) and
-   * stored nowhere: the next request replaces it, and a restart forgets it.
+   * The caller's own `Authorization` value from the last relayed request to each
+   * upstream. The map is keyed by the upstream base URL so a key captured for
+   * OpenRouter is never spent on RouterPlus, or the reverse. Values are memory-only
+   * and a restart forgets them.
    *
-   * @type {string | null}
+   * @type {Map<string, string>}
    */
-  let lastAuthorization = null
+  const lastAuthorizationByUpstream = new Map()
+
+  /** Remember one upstream's most recent caller key, bounded. */
+  function rememberAuthorization(upstream, authorization) {
+    const base = typeof upstream === 'string' ? upstream.trim().replace(/\/+$/, '') : ''
+    const value = typeof authorization === 'string' ? authorization.trim() : ''
+    if (base === '' || value === '') return
+    lastAuthorizationByUpstream.delete(base)
+    lastAuthorizationByUpstream.set(base, value)
+    if (lastAuthorizationByUpstream.size > 16) {
+      const oldest = lastAuthorizationByUpstream.keys().next().value
+      if (typeof oldest === 'string') lastAuthorizationByUpstream.delete(oldest)
+    }
+  }
+
+  /** Resolve one `apiKeyEnv` name through the credentials service, then the environment. */
+  async function resolveKeyEnv(envName) {
+    const name = typeof envName === 'string' ? envName.trim() : ''
+    if (name === '') return null
+    const credentials = (() => {
+      try {
+        return typeof ctx.get === 'function' ? ctx.get('credentials') : undefined
+      } catch {
+        return undefined
+      }
+    })()
+    let value
+    if (credentials !== undefined && credentials !== null && typeof credentials.resolve === 'function') {
+      try {
+        const hit = await credentials.resolve(name)
+        value = hit !== null && typeof hit === 'object' && typeof hit.value === 'string' ? hit.value : undefined
+      } catch {
+        value = undefined
+      }
+    }
+    if (typeof value !== 'string' || value.trim() === '') {
+      const ambient = process.env[name]
+      value = typeof ambient === 'string' ? ambient : undefined
+    }
+    if (typeof value !== 'string' || value.trim() === '') return null
+    const trimmed = value.trim()
+    return trimmed.startsWith('Bearer ') ? trimmed : `Bearer ${trimmed}`
+  }
 
   /**
    * The in-flight key for one read: the model, and whether the read is authenticated.
@@ -2223,6 +2465,114 @@ export function apply(ctx, rawConfig) {
     return { providers: after.providers, fetchedAt: after.at, cached: false }
   }
 
+  // ── the RouterPlus public catalog ────────────────────────────────────────
+  // RouterPlus's authenticated `/v1/models` lists what a key can call, but carries
+  // no context windows or prices. The public catalog adds those facts. Cache it for
+  // ten minutes, like the provider listing, and never block a request on it: the
+  // request path only reads a snapshot that is already warm.
+
+  const ROUTERPLUS_CATALOG_TTL_MS = 10 * 60 * 1000
+
+  /** @type {{ models: any[], total: number, fetchedAt: number } | null} */
+  let routerPlusCatalogCache = null
+
+  /** @type {{ message: string, at: number } | null} */
+  let routerPlusCatalogError = null
+
+  /** @type {Promise<{ models: any[], fetchedAt: number | null, cached: boolean, error: string | null }> | null} */
+  let routerPlusCatalogRead = null
+
+  /** The warm public catalog, or null when it is absent or stale. */
+  function routerPlusCatalogSnapshot() {
+    if (routerPlusCatalogCache === null) return null
+    if (Date.now() - routerPlusCatalogCache.fetchedAt >= ROUTERPLUS_CATALOG_TTL_MS) return null
+    return routerPlusCatalogCache
+  }
+
+  /**
+   * Read the public RouterPlus catalog, cached for {@link ROUTERPLUS_CATALOG_TTL_MS}.
+   * A failed read keeps the last good copy and returns its error beside it.
+   *
+   * @param {{ refresh?: boolean }} [options]
+   * @returns {Promise<{ models: any[], fetchedAt: number | null, cached: boolean, error: string | null }>}
+   */
+  async function readRouterPlusCatalog(options = {}) {
+    const refresh = options.refresh === true
+    const now = Date.now()
+    if (!refresh && routerPlusCatalogCache !== null && now - routerPlusCatalogCache.fetchedAt < ROUTERPLUS_CATALOG_TTL_MS) {
+      return { models: routerPlusCatalogCache.models, fetchedAt: routerPlusCatalogCache.fetchedAt, cached: true, error: null }
+    }
+    if (!refresh && routerPlusCatalogError !== null && now - routerPlusCatalogError.at < 30_000) {
+      return {
+        models: routerPlusCatalogCache?.models ?? [],
+        fetchedAt: routerPlusCatalogCache?.fetchedAt ?? null,
+        cached: routerPlusCatalogCache !== null,
+        error: routerPlusCatalogError.message,
+      }
+    }
+    if (routerPlusCatalogRead !== null) return routerPlusCatalogRead
+    routerPlusCatalogRead = (async () => {
+      try {
+        const result = await fetchRouterPlusCatalog({ fetch: globalThis.fetch })
+        routerPlusCatalogCache = { models: result.models, total: result.total, fetchedAt: result.fetchedAt }
+        routerPlusCatalogError = null
+        return { models: result.models, fetchedAt: result.fetchedAt, cached: false, error: null }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        routerPlusCatalogError = { message, at: Date.now() }
+        log('warn', 'could not read the RouterPlus public catalog', { reason: message })
+        return {
+          models: routerPlusCatalogCache?.models ?? [],
+          fetchedAt: routerPlusCatalogCache?.fetchedAt ?? null,
+          cached: routerPlusCatalogCache !== null,
+          error: message,
+        }
+      } finally {
+        routerPlusCatalogRead = null
+      }
+    })()
+    return routerPlusCatalogRead
+  }
+
+  /**
+   * RouterPlus provider rows for one model, shaped like the OpenRouter menu rows so the
+   * existing picker can render them. Unknown facts stay null, never zero.
+   *
+   * @param {string} model
+   */
+  const ROUTERPLUS_BYOK_LABELS = new Set(['openai', 'anthropic', 'azure', 'bedrock'])
+
+  /** Find a catalog row, also matching dated and `-latest` spellings of a family. */
+  function routerPlusCatalogModel(catalog, model) {
+    if (catalog === null || catalog === undefined || !Array.isArray(catalog.models)) return undefined
+    const exact = catalog.models.find((entry) => entry.id === model)
+    if (exact !== undefined) return exact
+    const family = model.replace(/-latest$/, '').replace(/-\d{8}$/, '')
+    return catalog.models.find((entry) => entry.id === family)
+  }
+
+  async function routerPlusProviderListing(model) {
+    const catalog = await readRouterPlusCatalog()
+    const row = routerPlusCatalogModel(catalog, model)
+    if (row === undefined) {
+      return {
+        providers: [],
+        groups: [],
+        fetchedAt: catalog.fetchedAt,
+        cached: catalog.cached,
+        error: catalog.error ?? 'this model is not in the RouterPlus public catalog',
+      }
+    }
+    const providers = routerPlusProviderRows(row)
+    return {
+      providers,
+      groups: routerPlusProviderGroups(providers),
+      fetchedAt: catalog.fetchedAt,
+      cached: catalog.cached,
+      error: catalog.error,
+    }
+  }
+
   // ── the server-tools catalog ─────────────────────────────────────────────
   // `GET <upstream>/tools` is the authoritative list of OpenRouter's server tools
   // and their parameter schemas. It needs a key, so the Host spends the caller's
@@ -2231,79 +2581,67 @@ export function apply(ctx, rawConfig) {
   // and stores only the catalog. The catalog is display/config data, never a
   // request-path dependency: a failed read leaves the configured tools untouched.
 
-  /** @type {{ tools: any[], fetchedAt: number } | null} */
-  let toolsCatalog = null
+  /** Per-provider catalog cache, errors and in-flight reads. @type {Map<string, { tools: any[], fetchedAt: number }>} */
+  const toolsCatalogs = new Map()
 
-  /** @type {{ message: string, at: number } | null} */
-  let toolsCatalogError = null
+  /** @type {Map<string, { message: string, at: number }>} */
+  const toolsCatalogErrors = new Map()
 
-  /** @type {Promise<{ tools: any[], fetchedAt: number | null, error: string | null }> | null} */
-  let toolsCatalogRead = null
+  /** @type {Map<string, Promise<{ tools: any[], fetchedAt: number | null, error: string | null }>>} */
+  const toolsCatalogReads = new Map()
 
   /** How long a failed catalog read is remembered before trying again. */
   const TOOLS_FAILURE_TTL_MS = 30_000
 
   /**
-   * The Authorization value to spend on the catalog read: the caller's own key
-   * from the last relayed request, else the key named by a provider row's
-   * `apiKeyEnv`. Nothing is persisted.
+   * The Authorization value to spend on a read for one upstream: the caller's own key
+   * from the last relayed request to that upstream, else the key named by a provider
+   * row that points there. A key from another upstream is never used. Nothing is
+   * persisted.
    *
+   * @param {string} upstream
    * @returns {Promise<string | null>}
    */
-  async function catalogAuthorization() {
-    if (typeof lastAuthorization === 'string' && lastAuthorization.trim() !== '') return lastAuthorization
+  async function authorizationForUpstream(upstream) {
+    const base = typeof upstream === 'string' ? upstream.trim().replace(/\/+$/, '') : ''
+    if (base === '') return null
+    const remembered = lastAuthorizationByUpstream.get(base)
+    if (typeof remembered === 'string' && remembered !== '') return remembered
     try {
       if (!bridge.available()) return null
       const live = await bridge.targets()
       /* The DSH credentials service is the authoritative store for a provider row's
          `apiKeyEnv`; the launch environment is the fallback for compositions without it.
-         The value is spent on the one catalog GET and never stored. */
-      const credentials = (() => {
-        try {
-          return typeof ctx.get === 'function' ? ctx.get('credentials') : undefined
-        } catch {
-          return undefined
-        }
-      })()
-      /* Only a route this relay forwards is a candidate: a provider row on another
-         endpoint carries *that* provider's key, and spending it on OpenRouter's catalog
-         would hand a credential to a host it was never meant for. A relay-backed row
-         whose target points at this upstream is preferred; the rest are fallbacks. */
+         The value is spent on the one read and never stored. */
       const targets = ownTargets()
       const candidates = []
       for (const source of live.sources ?? []) {
         const targetId = typeof source.targetId === 'string' ? source.targetId.trim() : ''
-        if (targetId === '') continue
         const envName = typeof source.apiKeyEnv === 'string' ? source.apiKeyEnv.trim() : ''
         if (envName === '') continue
-        const target = targets[targetId]
-        candidates.push({ envName, matches: target !== undefined && target.upstream === config.upstream })
+        const target = targetId !== '' ? targets[targetId] : undefined
+        const sourceBase = targetUrl(source.baseURL)
+        const matches = target !== undefined
+          ? target.upstream === base
+          // A relay-backed row whose target row is missing cannot name its endpoint, so
+          // its key is not spent on any upstream until the target is restored.
+          : targetId !== '' ? false : sourceBase === base
+        if (matches) candidates.push(envName)
       }
-      candidates.sort((a, b) => Number(b.matches) - Number(a.matches))
-      for (const candidate of candidates) {
-        const envName = candidate.envName
-        let value
-        if (credentials !== undefined && credentials !== null && typeof credentials.resolve === 'function') {
-          try {
-            const hit = await credentials.resolve(envName)
-            value = hit !== null && typeof hit === 'object' && typeof hit.value === 'string' ? hit.value : undefined
-          } catch {
-            value = undefined
-          }
-        }
-        if (typeof value !== 'string' || value.trim() === '') {
-          const ambient = process.env[envName]
-          value = typeof ambient === 'string' ? ambient : undefined
-        }
-        if (typeof value !== 'string' || value.trim() === '') continue
-        const trimmed = value.trim()
-        return trimmed.startsWith('Bearer ') ? trimmed : `Bearer ${trimmed}`
+      for (const envName of candidates) {
+        const value = await resolveKeyEnv(envName)
+        if (value !== null) return value
       }
     } catch {
-      // A profile that cannot be read is the same as no key: the catalog read fails
-      // with its own message and the configured tools still ride requests.
+      // A profile that cannot be read is the same as no key: the read fails with its
+      // own message and the configured tools still ride requests.
     }
     return null
+  }
+
+  /** The Authorization value for the global upstream, kept for the OpenRouter paths. */
+  async function catalogAuthorization() {
+    return authorizationForUpstream(config.upstream)
   }
 
   /**
@@ -2314,41 +2652,46 @@ export function apply(ctx, rawConfig) {
    * @param {{ refresh?: boolean }} [options]
    * @returns {Promise<{ tools: any[], fetchedAt: number | null, error: string | null }>}
    */
-  async function readToolsCatalog(options = {}) {
+  async function readToolsCatalog(options = {}, provider = DEFAULT_PROVIDER) {
     const refresh = options.refresh === true
     const now = Date.now()
-    if (!refresh && toolsCatalog !== null && now - toolsCatalog.fetchedAt < TOOLS_TTL_MS) {
-      return { tools: toolsCatalog.tools, fetchedAt: toolsCatalog.fetchedAt, error: null }
+    const current = toolsCatalogs.get(provider) ?? null
+    const failure = toolsCatalogErrors.get(provider) ?? null
+    if (!refresh && current !== null && now - current.fetchedAt < TOOLS_TTL_MS) {
+      return { tools: current.tools, fetchedAt: current.fetchedAt, error: null }
     }
-    if (!refresh && toolsCatalogError !== null && now - toolsCatalogError.at < TOOLS_FAILURE_TTL_MS) {
+    if (!refresh && failure !== null && now - failure.at < TOOLS_FAILURE_TTL_MS) {
       return {
-        tools: toolsCatalog?.tools ?? [],
-        fetchedAt: toolsCatalog?.fetchedAt ?? null,
-        error: toolsCatalogError.message,
+        tools: current?.tools ?? [],
+        fetchedAt: current?.fetchedAt ?? null,
+        error: failure.message,
       }
     }
-    if (toolsCatalogRead !== null) return toolsCatalogRead
-    toolsCatalogRead = (async () => {
+    const inFlight = toolsCatalogReads.get(provider)
+    if (inFlight !== undefined) return inFlight
+    const read = (async () => {
       try {
-        const authorization = await catalogAuthorization()
-        const result = await fetchToolsCatalog(config.upstream, { authorization })
-        toolsCatalog = { tools: result.tools, fetchedAt: result.fetchedAt }
-        toolsCatalogError = null
+        const result = provider === 'routerplus'
+          ? await fetchRouterPlusToolsCatalog({ fetch: globalThis.fetch })
+          : await fetchToolsCatalog(config.upstream, { authorization: await catalogAuthorization() })
+        toolsCatalogs.set(provider, { tools: result.tools, fetchedAt: result.fetchedAt })
+        toolsCatalogErrors.delete(provider)
         return { tools: result.tools, fetchedAt: result.fetchedAt, error: null }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        toolsCatalogError = { message, at: Date.now() }
-        log('warn', 'could not read the server-tools catalog', { reason: message })
+        toolsCatalogErrors.set(provider, { message, at: Date.now() })
+        log('warn', 'could not read the server-tools catalog', { provider, reason: message })
         return {
-          tools: toolsCatalog?.tools ?? [],
-          fetchedAt: toolsCatalog?.fetchedAt ?? null,
+          tools: current?.tools ?? [],
+          fetchedAt: current?.fetchedAt ?? null,
           error: message,
         }
       } finally {
-        toolsCatalogRead = null
+        toolsCatalogReads.delete(provider)
       }
     })()
-    return toolsCatalogRead
+    toolsCatalogReads.set(provider, read)
+    return read
   }
 
   /**
@@ -2357,14 +2700,15 @@ export function apply(ctx, rawConfig) {
    * @param {string} session
    * @param {{ tools: any[], fetchedAt: number | null, error: string | null }} catalog
    */
-  async function serverToolsAnswer(session, catalog) {
-    const state = await toolsForSession(session)
+  async function serverToolsAnswer(session, catalog, provider = DEFAULT_PROVIDER) {
+    const state = await toolsForSession(session, provider)
     return {
       ok: true,
       session,
+      provider,
       catalog: catalog.tools,
-      default: defaultServerTools(),
-      parameters: config.serverTools.parameters,
+      default: defaultServerTools(provider),
+      parameters: serverToolsConfig(provider).parameters,
       chosen: state.chosen,
       effective: state.effective,
       inherited: state.inherited,
@@ -2383,7 +2727,7 @@ export function apply(ctx, rawConfig) {
    * @param {any[]} catalog
    * @returns {string[] | null}
    */
-  function toolsInput(raw, catalog) {
+  function toolsInput(raw, catalog, provider = DEFAULT_PROVIDER) {
     if (raw === undefined || raw === null) return null
     if (!Array.isArray(raw)) {
       throw badRequest('tools must be an array of server tool ids, or null to inherit the profile default')
@@ -2392,7 +2736,7 @@ export function apply(ctx, rawConfig) {
     const ids = []
     for (const value of raw) {
       const id = typeof value === 'string' ? value.trim() : ''
-      if (!isServerToolId(id)) {
+      if (!isServerToolId(id, provider)) {
         throw badRequest(`unknown server tool ${JSON.stringify(String(value ?? ''))}`)
       }
       if (known.size > 0 && !known.has(id)) {
@@ -2409,12 +2753,20 @@ export function apply(ctx, rawConfig) {
    *
    * @param {{ default: string[], parameters: Record<string, Record<string, unknown>> }} next
    */
-  async function writeServerTools(next) {
+  async function writeServerTools(next, provider = DEFAULT_PROVIDER) {
     const { editor, entry, current } = ownRow()
-    await editor.edit(entry, (currentConfig) => ({
-      ...(isPlainObject(currentConfig) ? currentConfig : current),
-      serverTools: next,
-    }))
+    await editor.edit(entry, (currentConfig) => {
+      const base = isPlainObject(currentConfig) ? currentConfig : current
+      if (provider === 'routerplus') {
+        const existing = isPlainObject(base.routerplus) ? base.routerplus : {}
+        return { ...base, routerplus: { ...existing, serverTools: next } }
+      }
+      return { ...base, serverTools: next }
+    })
+    if (provider === 'routerplus') {
+      const base = currentRouterPlusConfig()
+      writtenRouterPlusConfig = normalizeRouterPlusConfig({ ...base, serverTools: next })
+    }
   }
 
   /**
@@ -2451,20 +2803,24 @@ export function apply(ctx, rawConfig) {
    *
    * @param {string} route
    * @param {unknown} supplied - the endpoint the caller already knows, if any.
-   * @returns {Promise<{ upstream: string, source: 'target' | 'route' | 'request' } | null>}
+   * @returns {Promise<{ upstream: string, source: 'target' | 'route' | 'request', provider: 'openrouter'|'routerplus' } | null>}
    */
   async function upstreamOf(route, supplied) {
     const source = await sourceOf(route)
     const baseURL = typeof source?.baseURL === 'string' ? source.baseURL : ''
     const mount = relayMountOf(baseURL)
     if (mount) {
-      const registered = targetUrl(ownTargets()[mount.targetId]?.upstream)
-      if (registered) return { upstream: registered, source: 'target' }
+      const target = ownTargets()[mount.targetId]
+      const registered = targetUrl(target?.upstream)
+      if (registered) return { upstream: registered, source: 'target', provider: providerOfTarget(target) }
+      const shared = targetUrl(supplied)
+      if (shared) return { upstream: shared, source: 'request', provider: detectProvider(shared) ?? DEFAULT_PROVIDER }
+      return null
     }
     const own = targetUrl(baseURL)
-    if (own) return { upstream: own, source: 'route' }
+    if (own) return { upstream: own, source: 'route', provider: detectProvider(own) ?? DEFAULT_PROVIDER }
     const shared = targetUrl(supplied)
-    if (shared) return { upstream: shared, source: 'request' }
+    if (shared) return { upstream: shared, source: 'request', provider: detectProvider(shared) ?? DEFAULT_PROVIDER }
     return null
   }
 
@@ -2476,13 +2832,25 @@ export function apply(ctx, rawConfig) {
    * streams without end must not be able to exhaust the Host process.
    *
    * @param {string} upstream - normalised endpoint, no trailing slash.
-   * @returns {Promise<{ models: Array<Record<string, any>>, skipped: number, duplicates: number, url: string }>}
+   * @returns {Promise<{ models: Array<Record<string, any>>, skipped: number, duplicates: number, url: string, provider: string, publicCatalogError?: string | null }>}
    */
-  async function fetchListing(upstream) {
+  async function fetchListing(upstream, provider = DEFAULT_PROVIDER) {
     const url = `${upstream}/models`
+    const headers = { accept: 'application/json' }
+    if (provider === 'routerplus') {
+      const authorization = await authorizationForUpstream(upstream)
+      if (authorization === null) {
+        throw badRequest(`${url} needs a RouterPlus API key; configure the provider row credential or send one request through the relay first`, 502)
+      }
+      headers.authorization = authorization
+    }
     let response
     try {
-      response = await fetch(url, { method: 'GET', headers: { accept: 'application/json' } })
+      response = await fetch(url, {
+        method: 'GET',
+        headers,
+        ...(provider === 'routerplus' ? { redirect: 'manual' } : {}),
+      })
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
       throw badRequest(`could not reach ${url}: ${reason}`, 502)
@@ -2502,7 +2870,16 @@ export function apply(ctx, rawConfig) {
       throw badRequest(`${url} did not answer with JSON`, 502)
     }
     try {
-      return { ...readLiveModels(payload), url }
+      if (provider === 'routerplus') {
+        const publicRead = await readRouterPlusCatalog()
+        return {
+          ...mergeRouterPlusModels(payload, publicRead.models),
+          url,
+          provider,
+          publicCatalogError: publicRead.error,
+        }
+      }
+      return { ...readLiveModels(payload), url, provider }
     } catch (error) {
       throw badRequest(`${url}: ${error instanceof Error ? error.message : String(error)}`, 502)
     }
@@ -2553,7 +2930,7 @@ export function apply(ctx, rawConfig) {
    * Idempotent by construction: the same endpoint, or the same request twice,
    * maps to one id, so pressing the checkbox again cannot fork the table.
    *
-   * @param {{ upstream?: unknown, tier?: unknown }} body
+   * @param {{ upstream?: unknown, tier?: unknown, provider?: unknown, id?: unknown }} body
    */
   async function ensureTarget(body) {
     const upstream = targetUrl(body?.upstream)
@@ -2563,11 +2940,6 @@ export function apply(ctx, rawConfig) {
     if (upstream.startsWith(currentOrigin())) {
       throw badRequest('that endpoint is this relay; pick the provider base URL instead of the relay URL')
     }
-    const rawTier = typeof body?.tier === 'string' ? body.tier.trim().toLowerCase() : ''
-    if (rawTier && !KNOWN_TIERS.includes(rawTier)) {
-      throw badRequest(`unknown service tier ${JSON.stringify(rawTier)}; use one of ${KNOWN_TIERS.join(', ')} or no tier`)
-    }
-    const tier = rawTier || null
     const table = ownTargets()
     const existing = Object.entries(table)
       .find(([, target]) => target.upstream === upstream)?.[0]
@@ -2576,20 +2948,34 @@ export function apply(ctx, rawConfig) {
       ? requested
       : (requested ?? existing ?? idForTarget(upstream))
     const configured = table[id]
+    const rawProvider = typeof body?.provider === 'string' ? body.provider.trim().toLowerCase() : ''
+    if (rawProvider !== '' && !PROVIDER_IDS.includes(rawProvider)) {
+      throw badRequest(`unknown provider ${JSON.stringify(rawProvider)}; use one of ${PROVIDER_IDS.join(', ')}`)
+    }
+    const provider = rawProvider !== ''
+      ? rawProvider
+      : configured !== undefined
+        ? providerOfTarget(configured)
+        : detectProvider(upstream) ?? DEFAULT_PROVIDER
+    const rawTier = typeof body?.tier === 'string' ? body.tier.trim().toLowerCase() : ''
+    if (rawTier && !KNOWN_TIERS.includes(rawTier)) {
+      throw badRequest(`unknown service tier ${JSON.stringify(rawTier)}; use one of ${KNOWN_TIERS.join(', ')} or no tier`)
+    }
+    const tier = provider === 'routerplus' ? null : rawTier || null
     const created = !configured
-    if (!configured || configured.tier !== tier) {
+    if (!configured || configured.tier !== tier || configured.provider !== provider) {
       await writeTargets((targets) => {
-        targets[id] = { upstream, tier }
+        targets[id] = { upstream, tier, provider }
         return targets
       })
     }
-    const target = { id, upstream, tier }
+    const target = { id, upstream, tier, provider }
     return {
       created,
       target,
       mount: mountFor(id, tier),
       baseURL: baseUrlFor(id, tier),
-      summary: { id, upstream, tier, created },
+      summary: { id, upstream, tier, provider, created },
     }
   }
 
@@ -2657,6 +3043,156 @@ export function apply(ctx, rawConfig) {
     }))
   }
 
+  /** Validate a RouterPlus max_price control. `null` clears it. */
+  function maxPriceInput(raw) {
+    if (raw === null || raw === undefined) return null
+    const parsed = normalizeMaxPrice(raw)
+    if (parsed === null) {
+      throw badRequest('maxPrice must name prompt and/or completion in USD per million tokens, each from 0 to 1000000')
+    }
+    return parsed
+  }
+
+  /** Persist the RouterPlus profile defaults without dropping its server-tool block. */
+  async function writeRouterPlusDefaults(patch) {
+    const { editor, entry, current } = ownRow()
+    let written = null
+    await editor.edit(entry, (currentConfig) => {
+      const base = isPlainObject(currentConfig) ? currentConfig : current
+      const existing = isPlainObject(base.routerplus) ? base.routerplus : {}
+      const next = normalizeRouterPlusConfig({
+        ...existing,
+        ...(Object.hasOwn(patch, 'preset') ? { defaultPreset: patch.preset } : {}),
+        ...(Object.hasOwn(patch, 'maxPrice') ? { maxPrice: patch.maxPrice } : {}),
+      })
+      written = next
+      return { ...base, routerplus: next }
+    })
+    const result = written ?? currentRouterPlusConfig()
+    writtenRouterPlusConfig = result
+    return result
+  }
+
+  /** The answer both the settings page and the composer chip read for RouterPlus routing. */
+  async function routerPlusRoutingAnswer(session, model, options = {}) {
+    const state = routerPlusSessionState(session)
+    const wanted = typeof model === 'string' ? model.trim() : ''
+    let listing = { providers: [], groups: [], error: null }
+    if (wanted !== '') {
+      if (options.cachedOnly === true) {
+        const snapshot = routerPlusCatalogSnapshot()
+        const row = snapshot === null ? undefined : routerPlusCatalogModel(snapshot, wanted)
+        if (row !== undefined) {
+          const providers = routerPlusProviderRows(row)
+          listing = { providers, groups: routerPlusProviderGroups(providers), error: null }
+        }
+      } else {
+        listing = await routerPlusProviderListing(wanted)
+      }
+    }
+    return {
+      ok: true,
+      session,
+      provider: 'routerplus',
+      model: wanted !== '' ? wanted : null,
+      preset: state.preset,
+      chosen: state.chosen,
+      default: {
+        preset: currentRouterPlusConfig().defaultPreset,
+        maxPrice: currentRouterPlusConfig().maxPrice,
+      },
+      presets: [...ROUTERPLUS_PRESET_IDS],
+      pin: state.pin,
+      maxPrice: state.maxPrice,
+      providers: listing.providers,
+      groups: listing.groups,
+      ...(listing.error ? { providersError: listing.error } : {}),
+    }
+  }
+
+  /** Short-lived cache for the RouterPlus balance answer. */
+  const routerPlusUsageCache = new Map()
+
+  /**
+   * Read the RouterPlus balance, recent attempts and effective limits with the caller's
+   * key. This is a UI read, never part of a model request; a failure answers `ok:false`
+   * with a sentence instead of taking the page down.
+   *
+   * @param {string} upstream
+   * @param {string} model
+   * @param {boolean} refresh
+   */
+  async function routerPlusUsageAnswer(upstream, model, refresh = false) {
+    const key = `${upstream}\u0000${model}`
+    const cached = routerPlusUsageCache.get(key)
+    if (!refresh && cached !== undefined && Date.now() - cached.at < 10_000) return cached.value
+    const authorization = await authorizationForUpstream(upstream)
+    if (authorization === null) {
+      return { ok: false, provider: 'routerplus', upstream, error: 'no RouterPlus API key is configured for this route' }
+    }
+    try {
+      const headers = { accept: 'application/json', authorization }
+      const usageResponse = await fetch(`${upstream}/usage`, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8_000),
+      })
+      if (!usageResponse.ok) {
+        return { ok: false, provider: 'routerplus', upstream, status: usageResponse.status, error: `usage endpoint answered ${usageResponse.status}` }
+      }
+      const usageText = await usageResponse.text()
+      if (Buffer.byteLength(usageText, 'utf8') > 2 * 1024 * 1024) {
+        return { ok: false, provider: 'routerplus', upstream, error: 'usage endpoint answered with too many bytes' }
+      }
+      let usage
+      try {
+        usage = parseRouterPlusUsage(usageText)
+      } catch (error) {
+        return { ok: false, provider: 'routerplus', upstream, error: error instanceof Error ? error.message : String(error) }
+      }
+      let limits = null
+      if (model !== '') {
+        try {
+          const limitResponse = await fetch(`${upstream}/limits?model=${encodeURIComponent(model)}`, {
+            method: 'GET',
+            headers,
+            redirect: 'manual',
+            signal: AbortSignal.timeout(8_000),
+          })
+          if (limitResponse.ok) {
+            const text = await limitResponse.text()
+            if (Buffer.byteLength(text, 'utf8') <= 256 * 1024) {
+              const parsed = JSON.parse(text)
+              if (isPlainObject(parsed)) limits = parsed
+            }
+          }
+        } catch {
+          limits = null
+        }
+      }
+      const value = {
+        ok: true,
+        provider: 'routerplus',
+        upstream,
+        balanceUsd: usage.balanceUsd,
+        creditedUsd: usage.creditedUsd,
+        spentUsd: usage.spentUsd,
+        recentAttempts: usage.recentAttempts,
+        limits,
+        fetchedAt: Date.now(),
+      }
+      routerPlusUsageCache.set(key, { at: Date.now(), value })
+      if (routerPlusUsageCache.size > 16) {
+        const oldest = routerPlusUsageCache.keys().next().value
+        if (typeof oldest === 'string') routerPlusUsageCache.delete(oldest)
+      }
+      return value
+    } catch (error) {
+      return { ok: false, provider: 'routerplus', upstream, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
   const control = {
     [`${CONTROL_PREFIX}/health`]: controlRoute((req, res) => {
       if (!requireMethod(req, res, 'GET')) return
@@ -2685,6 +3221,7 @@ export function apply(ctx, rawConfig) {
         // can not infer: this answer can arrive while the relay failed to bind.
         bound: bound !== undefined,
         port: address.port,
+        provider: config.provider,
         upstream: config.upstream,
         routes: config.routes,
         tiers: [...new Set(Object.values(config.routes).filter((tier) => tier !== null))],
@@ -2708,6 +3245,14 @@ export function apply(ctx, rawConfig) {
           default: defaultPrecision(),
           floorBypassed: floorBypassedSnapshot(),
         },
+        providers: {
+          openrouter: { presets: PRESET_IDS, default: defaultPreset() },
+          routerplus: {
+            presets: ROUTERPLUS_PRESET_IDS,
+            default: currentRouterPlusConfig().defaultPreset,
+            maxPrice: currentRouterPlusConfig().maxPrice,
+          },
+        },
         metrics: await usageSnapshot(),
       })
     }),
@@ -2720,6 +3265,7 @@ export function apply(ctx, rawConfig) {
         id,
         upstream: target.upstream,
         tier: target.tier,
+        provider: providerOfTarget(target),
         mount: mountFor(id, target.tier),
         baseURL: baseUrlFor(id, target.tier),
         // Which provider row is currently pointed here, when one is: the link is
@@ -2737,6 +3283,14 @@ export function apply(ctx, rawConfig) {
         return
       }
       const targets = await bridge.targets()
+      const sources = (targets.sources ?? []).map((source) => ({
+        ...source,
+        provider: providerForSource(source),
+      }))
+      const created = (targets.created ?? []).map((source) => ({
+        ...source,
+        provider: providerForSource(source),
+      }))
       for (const entry of custom) {
         const owner = (targets.sources ?? []).find((source) => source.baseURL === entry.baseURL)
         if (owner) entry.route = owner.key
@@ -2744,6 +3298,8 @@ export function apply(ctx, rawConfig) {
       sendJson(res, 200, {
         available: true,
         ...targets,
+        sources,
+        created,
         custom,
         // The preset is a Session-level runtime choice, so the page only needs to know
         // what new Sessions inherit and which presets a Session may pick.
@@ -2753,6 +3309,14 @@ export function apply(ctx, rawConfig) {
         // Sending it with the tier table is what lets both controls be read — and written
         // back — from the same answer, instead of a second request for one preference.
         precision: { default: defaultPrecision(), floors: PRECISION_IDS },
+        providers: {
+          openrouter: { presets: PRESET_IDS, default: defaultPreset() },
+          routerplus: {
+            presets: ROUTERPLUS_PRESET_IDS,
+            default: currentRouterPlusConfig().defaultPreset,
+            maxPrice: currentRouterPlusConfig().maxPrice,
+          },
+        },
         // What a repair would fill: `false` = never, `null` = only from evidence
         // already declared elsewhere in the profile, object = the fallback map.
         reasoning: {
@@ -2928,13 +3492,15 @@ export function apply(ctx, rawConfig) {
         const query = new URL(req.url ?? '/', 'http://relay.invalid').searchParams
         const session = (query.get('session') ?? '').trim()
         const refresh = query.get('refresh') === '1' || query.get('refresh') === 'true'
-        const catalog = await readToolsCatalog({ refresh })
-        sendJson(res, 200, await serverToolsAnswer(session, catalog))
+        const provider = normalizeProvider(query.get('provider'), DEFAULT_PROVIDER)
+        const catalog = await readToolsCatalog({ refresh }, provider)
+        sendJson(res, 200, await serverToolsAnswer(session, catalog, provider))
         return
       }
       if (!requireMethod(req, res, 'POST')) return
       const body = await readJsonBody(req)
       const session = typeof body.session === 'string' ? body.session.trim() : ''
+      const provider = normalizeProvider(body.provider, DEFAULT_PROVIDER)
       if (!session) {
         sendJson(res, 400, { error: { message: 'session is required: the Session whose server tools are being set' } })
         return
@@ -2943,18 +3509,23 @@ export function apply(ctx, rawConfig) {
         sendJson(res, 400, { error: { message: 'session must be at most 128 characters' } })
         return
       }
-      const catalog = await readToolsCatalog()
-      const tools = toolsInput(body.tools, catalog.tools)
-      writeSessionTools(session, tools)
-      log('info', 'chose server tools for session', { session, tools })
-      const answer = await serverToolsAnswer(session, catalog)
+      const catalog = await readToolsCatalog({}, provider)
+      const tools = toolsInput(body.tools, catalog.tools, provider)
+      writeSessionTools(session, tools, provider)
+      log('info', 'chose server tools for session', { session, provider, tools })
+      const answer = await serverToolsAnswer(session, catalog, provider)
       /* Tell the live Agent about the selection change now, rather than waiting for the
          next request: the note enters the next admitted step. A cleared selection gets a
          short notice so the model does not keep reaching for a tool that is gone. */
       const agent = liveAgentOf(session)
       if (agent !== null) {
-        if (answer.effective.length > 0) injectServerToolsNote(agent, serverToolsNote(answer.effective))
-        else injectServerToolsNote(agent, 'OpenRouter server tools are no longer selected for this Session.')
+        if (answer.effective.length > 0) injectServerToolsNote(agent, serverToolsNote(answer.effective, provider))
+        else {
+          injectServerToolsNote(
+            agent,
+            `${provider === 'routerplus' ? 'RouterPlus' : 'OpenRouter'} server tools are no longer selected for this Session.`,
+          )
+        }
       }
       sendJson(res, 200, answer)
     }),
@@ -2967,9 +3538,10 @@ export function apply(ctx, rawConfig) {
     [`${CONTROL_PREFIX}/server-tools/config`]: controlRoute(async (req, res) => {
       if (!requireMethod(req, res, 'POST')) return
       const body = await readJsonBody(req)
+      const provider = normalizeProvider(body.provider, DEFAULT_PROVIDER)
       const raw = body.serverTools !== undefined ? body.serverTools : body
-      const next = normalizeServerTools(raw)
-      const catalog = await readToolsCatalog()
+      const next = normalizeServerTools(raw, provider)
+      const catalog = await readToolsCatalog({}, provider)
       if (catalog.tools.length > 0) {
         const known = new Set(catalog.tools.map((tool) => tool.id))
         for (const id of next.default) {
@@ -2978,12 +3550,13 @@ export function apply(ctx, rawConfig) {
           }
         }
       }
-      await outsideHmrTransaction(ctx, () => writeServerTools(next))
+      await outsideHmrTransaction(ctx, () => writeServerTools(next, provider))
       log('info', 'saved the server-tools preference', {
+        provider,
         default: next.default,
         configured: Object.keys(next.parameters),
       })
-      sendJson(res, 200, { ok: true, serverTools: next })
+      sendJson(res, 200, { ok: true, provider, serverTools: next })
     }),
 
     /**
@@ -3003,7 +3576,30 @@ export function apply(ctx, rawConfig) {
     [`${CONTROL_PREFIX}/providers`]: controlRoute(async (req, res) => {
       if (!requireMethod(req, res, 'GET')) return
       const query = new URL(req.url ?? '/', 'http://relay.invalid').searchParams
-      const model = baseModelId((query.get('model') ?? '').trim())
+      // Older OpenRouter clients omit `provider`; keep their listing OpenRouter even when
+      // the global upstream is RouterPlus. RouterPlus callers pass it explicitly.
+      const provider = normalizeProvider(query.get('provider'), DEFAULT_PROVIDER)
+      const model = provider === 'routerplus'
+        ? (query.get('model') ?? '').trim()
+        : baseModelId((query.get('model') ?? '').trim())
+      if (provider === 'routerplus') {
+        if (model === '') {
+          sendJson(res, 400, { error: { message: 'model is required: the model id whose providers to list' } })
+          return
+        }
+        const listing = await routerPlusProviderListing(model)
+        sendJson(res, 200, {
+          ok: true,
+          provider: 'routerplus',
+          model,
+          fetchedAt: listing.fetchedAt,
+          cached: listing.cached === true,
+          providers: listing.providers,
+          groups: listing.groups,
+          ...(listing.error ? { error: listing.error } : {}),
+        })
+        return
+      }
       // Every model this plugin can pin is `<author>/<slug>`; anything else has no
       // OpenRouter listing to read, so it is a bad request rather than an empty menu.
       if (model === '' || !model.includes('/')) {
@@ -3021,6 +3617,7 @@ export function apply(ctx, rawConfig) {
       }))
       sendJson(res, 200, {
         ok: true,
+        provider: 'openrouter',
         model,
         fetchedAt: listing.fetchedAt,
         cached: listing.cached === true,
@@ -3249,7 +3846,10 @@ export function apply(ctx, rawConfig) {
       if (!endpoint) {
         throw badRequest(`cannot tell where provider route ${JSON.stringify(route)} points: it declares no baseURL and none was supplied`)
       }
-      const listing = await fetchListing(endpoint.upstream)
+      const provider = endpoint.source === 'target'
+        ? endpoint.provider
+        : normalizeProvider(query.get('provider'), endpoint.provider)
+      const listing = await fetchListing(endpoint.upstream, provider)
       // `inRoute` is what the picker renders as "already added": the full live
       // catalogue stays visible, and the ids this route already declares are marked
       // so they cannot be added twice.
@@ -3259,6 +3859,8 @@ export function apply(ctx, rawConfig) {
         route,
         upstream: endpoint.upstream,
         source: endpoint.source,
+        provider,
+        ...(listing.publicCatalogError ? { catalogError: listing.publicCatalogError } : {}),
         live: {
           count: models.length,
           skipped: listing.skipped,
@@ -3291,7 +3893,10 @@ export function apply(ctx, rawConfig) {
       if (!endpoint) {
         throw badRequest(`cannot tell where provider route ${JSON.stringify(route)} points: it declares no baseURL and none was supplied`)
       }
-      const catalogue = await fetchListing(endpoint.upstream)
+      const provider = endpoint.source === 'target'
+        ? endpoint.provider
+        : normalizeProvider(body.provider, endpoint.provider)
+      const catalogue = await fetchListing(endpoint.upstream, provider)
       const result = await outsideHmrTransaction(ctx, () =>
         bridge.addModels({
           route,
@@ -3306,7 +3911,7 @@ export function apply(ctx, rawConfig) {
         removed: result.removed.length,
         total: result.total,
       })
-      sendJson(res, 200, { ok: true, route, upstream: endpoint.upstream, ...result })
+      sendJson(res, 200, { ok: true, route, upstream: endpoint.upstream, provider, ...result })
     }),
 
     [`${CONTROL_PREFIX}/targets/register`]: controlRoute(async (req, res) => {
@@ -3396,7 +4001,7 @@ export function apply(ctx, rawConfig) {
           })
           return
         }
-        request = { ...body, upstream: known.upstream }
+        request = { ...body, upstream: known.upstream, provider: body.provider ?? providerOfTarget(known) }
       }
       // No tier is pinned on the way in: one target serves every tier, and which one a
       // request runs on is decided per Session by the relay.
@@ -3410,7 +4015,14 @@ export function apply(ctx, rawConfig) {
         return
       }
       const registered = await outsideHmrTransaction(ctx, () =>
-        ensureTarget({ upstream: request.upstream, id: typeof body.id === 'string' ? body.id : undefined }),
+        ensureTarget({
+          upstream: request.upstream,
+          // A re-attach of an already routed row must keep its own target id. Two targets
+          // can share an upstream; without this, the provider change could land on the
+          // other one before the ownership check below rejects the request.
+          id: current ? current.targetId : (typeof body.id === 'string' ? body.id : undefined),
+          provider: request.provider,
+        }),
       )
       if (current && current.targetId !== registered.target.id) {
         sendJson(res, 400, {
@@ -3474,8 +4086,143 @@ export function apply(ctx, rawConfig) {
         route,
         baseURL: target.upstream,
         changed: planned.changed,
-        target: { id, upstream: target.upstream, tier: target.tier },
+        target: { id, upstream: target.upstream, tier: target.tier, provider: providerOfTarget(target) },
       })
+    }),
+
+    /**
+     * RouterPlus routing for one Session: its preset, provider pin and price cap.
+     * `GET` reports the current state; `POST` changes any named field and keeps the
+     * rest. Memory only, like the OpenRouter per-Session choices.
+     */
+    [`${CONTROL_PREFIX}/routerplus/routing`]: controlRoute(async (req, res) => {
+      if (req.method === 'GET') {
+        const query = new URL(req.url ?? '/', 'http://relay.invalid').searchParams
+        const session = (query.get('session') ?? '').trim()
+        const model = (query.get('model') ?? '').trim()
+        // Never block a cold chip on the public catalog; /providers supplies rows in parallel.
+        sendJson(res, 200, await routerPlusRoutingAnswer(session, model, { cachedOnly: true }))
+        return
+      }
+      if (!requireMethod(req, res, 'POST')) return
+      const body = await readJsonBody(req)
+      const session = typeof body.session === 'string' ? body.session.trim() : ''
+      if (!session) {
+        sendJson(res, 400, { error: { message: 'session is required: the Session whose RouterPlus routing is being set' } })
+        return
+      }
+      if (session.length > 128) {
+        sendJson(res, 400, { error: { message: 'session must be at most 128 characters' } })
+        return
+      }
+      const model = typeof body.model === 'string' ? body.model.trim() : ''
+      /** @type {{ preset?: string|null, pin?: { tag: string, name: string }|null, maxPrice?: object|null }} */
+      const patch = {}
+      if (Object.hasOwn(body, 'preset')) {
+        if (body.preset === null || body.preset === '') {
+          patch.preset = null
+        } else {
+          const preset = typeof body.preset === 'string' ? body.preset.trim().toLowerCase() : ''
+          if (!ROUTERPLUS_PRESET_IDS.includes(preset)) {
+            throw badRequest(`unknown RouterPlus preset ${JSON.stringify(String(body.preset ?? ''))}; use one of ${ROUTERPLUS_PRESET_IDS.join(', ')}`)
+          }
+          patch.preset = preset
+        }
+      }
+      if (Object.hasOwn(body, 'pin')) {
+        if (body.pin === null || body.pin === '') {
+          patch.pin = null
+        } else {
+          const rawTag = typeof body.pin === 'string' ? body.pin : isPlainObject(body.pin) ? body.pin.tag : ''
+          const tag = typeof rawTag === 'string' ? rawTag.trim() : ''
+          if (!tag) throw badRequest('pin must be a RouterPlus provider id, or null to clear it')
+          if (tag.length > 128) throw badRequest('pin must be at most 128 characters')
+          let name = tag
+          if (model !== '') {
+            const listing = await routerPlusProviderListing(model)
+            if (listing.providers.length === 0 && listing.error && !/not in the RouterPlus public catalog/.test(listing.error)) {
+              sendJson(res, 502, {
+                error: { message: `could not read the RouterPlus provider catalog: ${listing.error}` },
+              })
+              return
+            }
+            const row = listing.providers.find((provider) => provider.tag === tag)
+            const listed = listing.providers.length > 0
+            if (listed && row === undefined && !ROUTERPLUS_BYOK_LABELS.has(tag)) {
+              sendJson(res, 404, {
+                error: { message: `RouterPlus model ${JSON.stringify(model)} does not list provider ${JSON.stringify(tag)}` },
+              })
+              return
+            }
+            if (row !== undefined) name = row.name
+          }
+          patch.pin = { tag, name }
+        }
+      }
+      if (Object.hasOwn(body, 'maxPrice')) patch.maxPrice = maxPriceInput(body.maxPrice)
+      writeRouterPlusSessionState(session, patch)
+      log('info', 'chose RouterPlus routing for session', { session, preset: patch.preset, pin: patch.pin?.tag, maxPrice: patch.maxPrice })
+      sendJson(res, 200, await routerPlusRoutingAnswer(session, model))
+    }),
+
+    /** Persist the RouterPlus preset and price cap every unchosen Session inherits. */
+    [`${CONTROL_PREFIX}/routerplus/routing/default`]: controlRoute(async (req, res) => {
+      if (!requireMethod(req, res, 'POST')) return
+      const body = await readJsonBody(req)
+      const patch = {}
+      if (Object.hasOwn(body, 'preset')) {
+        if (body.preset === null || body.preset === '') {
+          patch.preset = null
+        } else {
+          const preset = typeof body.preset === 'string' ? body.preset.trim().toLowerCase() : ''
+          if (!ROUTERPLUS_PRESET_IDS.includes(preset)) {
+            throw badRequest(`unknown RouterPlus preset ${JSON.stringify(String(body.preset ?? ''))}; use one of ${ROUTERPLUS_PRESET_IDS.join(', ')}`)
+          }
+          patch.preset = preset
+        }
+      }
+      if (Object.hasOwn(body, 'maxPrice')) patch.maxPrice = maxPriceInput(body.maxPrice)
+      const written = await outsideHmrTransaction(ctx, () => writeRouterPlusDefaults(patch))
+      log('info', 'saved RouterPlus routing defaults', { defaultPreset: written.defaultPreset, maxPrice: written.maxPrice })
+      sendJson(res, 200, {
+        ok: true,
+        default: { preset: written.defaultPreset, maxPrice: written.maxPrice },
+        presets: [...ROUTERPLUS_PRESET_IDS],
+      })
+    }),
+
+    /** RouterPlus balance, recent attempts and effective limits for one route or upstream. */
+    [`${CONTROL_PREFIX}/routerplus/usage`]: controlRoute(async (req, res) => {
+      if (!requireMethod(req, res, 'GET')) return
+      const query = new URL(req.url ?? '/', 'http://relay.invalid').searchParams
+      const route = (query.get('route') ?? '').trim()
+      const model = (query.get('model') ?? '').trim()
+      const refresh = query.get('refresh') === '1' || query.get('refresh') === 'true'
+      let upstream = null
+      if (route !== '') {
+        const endpoint = await upstreamOf(route, query.get('upstream'))
+        if (!endpoint) {
+          sendJson(res, 400, { error: { message: `cannot tell where provider route ${JSON.stringify(route)} points` } })
+          return
+        }
+        if (endpoint.provider !== 'routerplus') {
+          sendJson(res, 400, { error: { message: `provider route ${JSON.stringify(route)} is not a RouterPlus route` } })
+          return
+        }
+        upstream = endpoint.upstream
+      } else {
+        const supplied = targetUrl(query.get('upstream'))
+        if (supplied) {
+          upstream = supplied
+        } else if (config.provider === 'routerplus') {
+          upstream = config.upstream
+        }
+      }
+      if (upstream === null) {
+        sendJson(res, 400, { error: { message: 'route or upstream is required for a RouterPlus balance read' } })
+        return
+      }
+      sendJson(res, 200, await routerPlusUsageAnswer(upstream, model, refresh))
     }),
   }
 
@@ -3563,6 +4310,7 @@ export function apply(ctx, rawConfig) {
     host: config.host,
     port: config.port,
     portFallback: config.portFallback,
+    provider: config.provider,
     upstream: config.upstream,
     routes: config.routes,
     control,
@@ -3579,7 +4327,7 @@ export function apply(ctx, rawConfig) {
     // The tier and precision a bare mount should apply for the Session carrying the
     // request. The relay only asks; every choice, and the admission decision behind the
     // precision filter, lives here in the plugin.
-    resolveSessionRecipe: (session, model) => recipeForSession(session, model),
+    resolveSessionRecipe: (session, model, provider) => recipeForSession(session, model, provider),
     onRecord: (entry) => {
       metrics.record(entry)
       scheduleUsageWrite()
@@ -3589,19 +4337,16 @@ export function apply(ctx, rawConfig) {
        reports them null on every endpoint, so a menu that only ever read anonymously would
        never have a number to show. Nothing is awaited and nothing is stored but the rows —
        the key lives exactly as long as the call, like the generation lookup above. */
-    onModelSeen: (model, authorization, destination) => {
+    onModelSeen: (model, authorization, destination, provider = DEFAULT_PROVIDER) => {
       if (typeof authorization !== 'string' || authorization === '') return
-      /* Only for a request this plugin forwarded to its own upstream. A target mount can be
-         pointed at any API, and the key the client sent belongs to *that* one — spending it
-         on OpenRouter would hand another provider's credential to a host it was never meant
-         for. A listing is only readable at the configured upstream anyway, so the guard
-         costs nothing but the check. */
-      if (typeof destination !== 'string' || !destination.startsWith(`${config.upstream}/`)) return
-      // Kept in memory only, for the server-tools catalog read: that endpoint needs a
-      // key, and this is the caller's own, forwarded verbatim for one GET. A fresh key
-      // also clears a remembered catalog failure, so the next open retries immediately.
-      lastAuthorization = authorization
-      toolsCatalogError = null
+      if (typeof destination !== 'string' || destination === '') return
+      /* Remember the key against the upstream it was actually sent to. A key from one
+         provider is never spent on another upstream. Kept in memory only. */
+      rememberAuthorization(destination, authorization)
+      toolsCatalogErrors.delete(normalizeProvider(provider, DEFAULT_PROVIDER))
+      /* OpenRouter's provider menu is the only one that needs a keyed listing read. */
+      if (normalizeProvider(provider, DEFAULT_PROVIDER) !== 'openrouter') return
+      if (destination !== config.upstream && !destination.startsWith(`${config.upstream}/`)) return
       const id = baseModelId(model).trim()
       // A model this relay cannot read an OpenRouter listing for — one on another
       // provider's namespace, or no model at all — is simply not warmed.
@@ -3706,8 +4451,12 @@ export function apply(ctx, rawConfig) {
               ? String(agent.session.id ?? '')
               : ''
             if (sessionId === '') return
-            const state = await toolsForSession(sessionId)
-            if (state.effective.length > 0) injectServerToolsNote(agent, serverToolsNote(state.effective))
+            for (const provider of PROVIDER_IDS) {
+              const state = await toolsForSession(sessionId, provider)
+              if (state.effective.length > 0) {
+                injectServerToolsNote(agent, serverToolsNote(state.effective, provider))
+              }
+            }
           } catch {
             /* A context note must never fail agent creation. */
           }

@@ -66,6 +66,9 @@ dsh-llm-pi-ai ──► dsh-openrouter-plus relay ──► https://openrouter.a
 | `lib/quantization.js` | relay-core | `normalizePrecision(raw) -> { floor, includeUnknown, allow }`, `precisionLabel(value)`, `PRECISION_IDS`, `QUANTIZATION_LEVELS`; the twelve-value enum materialised into the allowlist `provider.quantizations` accepts. Pure, no I/O |
 | `lib/endpoints.js` | relay-core | `parseEndpoints(payload, maxBytes)`, `levelsFrom(endpoints)`, `survives(allow, levels)`, `fetchEndpoints(upstream, model, { fetch })`; per-endpoint precision for admission control. Injected fetch, no network in tests |
 | `lib/providers.js` | relay-core | `parseProviders(payload, maxBytes)`, `sortProviders`, `groupProviders`, `findProvider`, `pinnedFacets`, `precisionLevels`, `tagsOf`, `readProviders(upstream, model, { fetch, authorization })`; the same listing read for *display* — full rows, dollars per million, the `latency`/`throughput` p50·p90 pair, groups in the model page's order. Injected fetch, no network in tests |
+| `lib/routerplus.js` | provider-adapter | Provider detection and normalisation (`detectProvider`, `normalizeProvider`, `providerOfTarget`), RouterPlus presets and `applyRouterPlusRecipe`, public catalog parsing, model merge with `synthesizeModel`, provider rows and catalog fetch. Pure except the injected-fetch catalog read |
+| `lib/routerplus-tools.js` | provider-adapter | The seven RouterPlus server-tool definitions and JSON schemas, `isRouterPlusToolId`, `normalizeRouterPlusToolParameters`, `/api/tools.json` parsing and bounded fetch |
+| `lib/routerplus-usage.js` | provider-adapter | `parseRouterPlusGeneration`, `parseRouterPlusUsage`, `parseRouterPlusLimits`, `fillFromRouterPlusGeneration`; the per-attempt audit and the missing-field fill helper |
 | `lib/config-bridge.js` | config-bridge | `createConfigBridge(options) -> { available, targets, removeRoute, repairRoutes, repointRoute, restoreRoute, listRoutes, reasoning }` |
 | `lib/control-client.js` | terminal-outlet | `createControlClient({ origin }) -> { get, post, request, origin }`, `CONTROL_PREFIX`, `CONTROL_CLIENT_HEADER`, `CONTROL_CLIENTS`; one mount prefix, one header, one timeout, and `ControlUnavailable`/`ControlRejected` carrying a sentence rather than a stack |
 | `lib/control-origin.js` | terminal-outlet | `createOriginResolver({ candidates, ownOrigin, host, port, portFallback, probe }) -> { resolve, invalidate, known }`, `probeRelay`, `loopbackOriginsOf`, `isLoopbackHostname`, `originOf`; the candidate order, the 30-second cache and the fallback scan. Injected fetch, no network in tests |
@@ -117,6 +120,17 @@ dispatch call, not a second implementation.
 | `POST /__openrouter-plus/widget` | `{ enabled: boolean }` | `{ ok: true, usageWidget: { enabled } }`; one config write — the sidebar card's preference (`usageWidget` on the plugin row). A non-boolean `enabled` is a `400` |
 | `GET /__openrouter-plus/user-tracking` | — | `{ ok: true, userTracking: { enabled, id } }`; read from the live plugin row, not the boot snapshot, so a toggle is visible before the reload lands |
 | `POST /__openrouter-plus/user-tracking` | `{ enabled: boolean }` | `{ ok: true, userTracking: { enabled, id } }`; one config write on the `userTracking` key. Turning it on mints `dsh-<32 hex>` when no id is stored; turning it off keeps the id, so a re-enable sends the same value. A non-boolean `enabled` is a `400` |
+| `GET/POST /__openrouter-plus/routerplus/routing` | `?session=&model=` or `{ session, model?, preset?, pin?, maxPrice? }` | The RouterPlus Session routing state: preset, provider pin and price cap. Memory only; `null` clears a field |
+| `POST /__openrouter-plus/routerplus/routing/default` | `{ preset?, maxPrice? }` | Profile defaults under `routerplus.defaultPreset` and `routerplus.maxPrice` |
+| `GET /__openrouter-plus/routerplus/usage` | `?route=&model=&upstream=&refresh=1` | Balance, recent attempts and effective limits from the RouterPlus API, using the route key and a 10 s cache |
+
+Every target carries `provider: 'openrouter' | 'routerplus'`. The target registry defaults it from the
+hostname (`openrouter.ai` or `routerplus.com` and their subdomains); unknown hosts default to
+`openrouter`, and the settings page can change it. The relay passes the target provider to the
+recipe resolver, response metadata capture, generation lookup and `onModelSeen`. The global
+`upstream` has a `provider` field with the same values. RouterPlus uses
+`routerplus.serverTools` and the `routerplus.*` control routes; the existing `serverTools` key and
+`/tier`, `/precision`, `/provider` routes stay OpenRouter-only.
 
 A write must carry an `x-oorp-client` header naming an accepted front door (`web` or `tui`); the
 relay answers `403` otherwise (a cheap cross-site-request guard: a foreign origin cannot add that

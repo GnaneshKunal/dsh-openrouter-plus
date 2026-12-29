@@ -1604,3 +1604,547 @@ test('a request naming an OpenRouter preset is left to that preset, whatever the
   assert.equal(plain.headers.get('x-oorp-openrouter-preset'), null)
   assert.equal(plain.headers.get('x-oorp-pin'), 'acme/fp8', 'a request without a preset is routed as before')
 })
+
+// ---- RouterPlus provider context ------------------------------------------
+
+test('normalizeRecipe() preserves RouterPlus controls and drops foreign tools', () => {
+  const recipe = normalizeRecipe({
+    provider: ' ROUTERPLUS ',
+    preset: 'strict',
+    sort: 'price',
+    allowFallbacks: false,
+    requireParameters: true,
+    maxPrice: { prompt: 1.5, completion: 2 },
+    order: [' p1 ', 'p2'],
+    ignore: ['p3'],
+    tools: [
+      { type: 'parallel:search', parameters: { max_uses: 3, mode: 'fast', bogus: 1 } },
+      { type: 'openrouter:web_search' },
+      { type: 'parallel:extract', parameters: { max_urls: 99 } },
+    ],
+  })
+  assert.equal(recipe.provider, 'routerplus')
+  assert.equal(recipe.preset, 'strict')
+  assert.equal(recipe.sort, 'price')
+  assert.equal(recipe.allowFallbacks, false)
+  assert.equal(recipe.requireParameters, true)
+  assert.deepEqual(recipe.maxPrice, { prompt: 1.5, completion: 2 })
+  assert.deepEqual(recipe.order, ['p1', 'p2'])
+  assert.deepEqual(recipe.ignore, ['p3'])
+  assert.deepEqual(recipe.tools, [
+    { type: 'parallel:search', parameters: { max_uses: 3, mode: 'fast' } },
+    { type: 'parallel:extract' },
+  ])
+
+  const openRouter = normalizeRecipe({
+    allowFallbacks: 'no',
+    maxPrice: { prompt: '1' },
+    order: ['ok', ''],
+    ignore: 'p1',
+    tools: [{ type: 'openrouter:web_search' }],
+  })
+  assert.equal(openRouter.provider, 'openrouter')
+  assert.equal(openRouter.allowFallbacks, null)
+  assert.equal(openRouter.maxPrice, null)
+  assert.equal(openRouter.order, null)
+  assert.equal(openRouter.ignore, null)
+  assert.deepEqual(openRouter.tools, [{ type: 'openrouter:web_search' }])
+  assert.equal(normalizeRecipe('flex').provider, 'openrouter')
+})
+
+test('applyRecipe() applies RouterPlus presets, caps, pin and tools', () => {
+  const auto = { model: 'acme/large' }
+  assert.equal(applyRecipe(auto, normalizeRecipe({ provider: 'routerplus', preset: 'auto' })), false)
+  assert.equal('provider' in auto, false)
+
+  const cheapest = { model: 'acme/large', provider: { custom: 'keep' } }
+  const cheapestRecipe = normalizeRecipe({ provider: 'routerplus', preset: 'cheapest', sort: 'price' })
+  assert.equal(applyRecipe(cheapest, cheapestRecipe), true)
+  assert.deepEqual(cheapest.provider, { custom: 'keep', sort: 'price' })
+  assert.equal(applyRecipe(cheapest, cheapestRecipe), false, 'idempotent')
+
+  const nofallback = normalizeRecipe({ provider: 'routerplus', preset: 'nofallback', allowFallbacks: false })
+  assert.equal(applyRecipe(cheapest, nofallback), true)
+  assert.equal(cheapest.provider.allow_fallbacks, false)
+  assert.equal(applyRecipe(cheapest, nofallback), false, 'idempotent')
+
+  const strict = normalizeRecipe({ provider: 'routerplus', preset: 'strict', requireParameters: true })
+  assert.equal(applyRecipe(cheapest, strict), true)
+  assert.equal(cheapest.provider.require_parameters, true)
+
+  const capped = normalizeRecipe({
+    provider: 'routerplus',
+    maxPrice: { prompt: 1 },
+    order: ['p2', 'p1'],
+    ignore: ['p3'],
+  })
+  assert.equal(applyRecipe(cheapest, capped), true)
+  assert.deepEqual(cheapest.provider.max_price, { prompt: 1 })
+  assert.deepEqual(cheapest.provider.order, ['p2', 'p1'])
+  assert.deepEqual(cheapest.provider.ignore, ['p3'])
+
+  const pinnedBody = {
+    model: 'acme/large',
+    provider: { sort: 'price', max_price: { prompt: 9 }, order: ['p1'], ignore: ['p2'], custom: 'keep' },
+  }
+  const pinnedRecipe = normalizeRecipe({
+    provider: 'routerplus',
+    pin: ' p1 ',
+    sort: 'price',
+    allowFallbacks: false,
+    requireParameters: true,
+    maxPrice: { prompt: 1 },
+    order: ['p2'],
+    ignore: ['p3'],
+    tools: [{ type: 'parallel:search', parameters: { max_uses: 2 } }],
+  })
+  assert.equal(applyRecipe(pinnedBody, pinnedRecipe), true)
+  assert.deepEqual(pinnedBody.provider, {
+    custom: 'keep',
+    only: ['p1'],
+    allow_fallbacks: false,
+    require_parameters: true,
+  })
+  assert.deepEqual(pinnedBody.tools, [{ type: 'parallel:search', parameters: { max_uses: 2 } }])
+  assert.equal(applyRecipe(pinnedBody, pinnedRecipe), false, 'idempotent')
+
+  // Provider isolation: an OpenRouter recipe never writes RouterPlus controls or tools.
+  const isolated = { model: 'acme/large' }
+  const openRouterRecipe = normalizeRecipe({
+    provider: 'openrouter',
+    tools: [{ type: 'routerplus:parallel:search' }, { type: 'openrouter:datetime' }],
+    allowFallbacks: false,
+    order: ['p1'],
+  })
+  assert.deepEqual(openRouterRecipe.tools, [{ type: 'openrouter:datetime' }])
+  assert.equal(applyRecipe(isolated, openRouterRecipe), true)
+  assert.deepEqual(isolated.tools, [{ type: 'openrouter:datetime' }])
+  assert.equal('provider' in isolated, false)
+  assert.equal('service_tier' in isolated, false)
+})
+
+test('findUsage() sums usage.server_tool_use counts when present', () => {
+  const found = findUsage('{"usage":{"prompt_tokens":2,"completion_tokens":1,"server_tool_use":{"web_search":2,"web_fetch":1}}}')
+  assert.equal(found.serverToolCalls, 3)
+  const plain = findUsage('{"usage":{"prompt_tokens":2,"completion_tokens":1}}')
+  assert.equal('serverToolCalls' in plain, false, 'the legacy usage shape is unchanged when absent')
+})
+
+test('a RouterPlus target mount applies its recipe, adds x-session-id and reads response headers', async () => {
+  /** @type {Array<{ url: string, headers: http.IncomingHttpHeaders, body: Record<string, any> }>} */
+  const seen = []
+  const gateway = await startServer(async (req, res) => {
+    const body = JSON.parse((await readRequestBody(req)).toString('utf8'))
+    seen.push({ url: req.url ?? '', headers: req.headers, body })
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'x-tm-provider': 'AcmeCloud',
+      'x-request-id': 'req-rp-42',
+      'x-tm-attempts': '2',
+      'x-tm-served-by': 'acme-east-1',
+      'x-tm-upstream-model': 'acme/large-2026',
+      'x-tm-dropped-params': 'temperature, top_p',
+      'x-tm-route-role': 'primary',
+      'x-tm-dedicated-endpoint': 'true',
+      'x-tm-auto-cache': 'hit',
+      'x-tm-remaining-rpm': '41',
+      'x-tm-remaining-tpm': '9500',
+      'x-tm-error-origin': 'upstream',
+      'x-tm-server-tools': 'web_search:2,web_fetch:1',
+    })
+    res.end(JSON.stringify({ usage: { prompt_tokens: 12, completion_tokens: 4, cost: 0.003 } }))
+  })
+
+  /** @type {object[]} */
+  const records = []
+  /** @type {string[]} */
+  const providerArgs = []
+  const { address } = await startRelay(gateway.origin, { '/v1': null }, {
+    generationLookup: false,
+    resolveTarget: () => ({ upstream: `${gateway.origin}/v1`, tier: null, provider: 'routerplus' }),
+    resolveSessionRecipe: (_session, _model, provider) => {
+      providerArgs.push(provider)
+      return {
+        provider: 'routerplus',
+        preset: 'cheapest',
+        sort: 'price',
+        allowFallbacks: false,
+        requireParameters: true,
+        maxPrice: { prompt: 2 },
+        pin: null,
+        pinChosen: null,
+        serviceTier: null,
+        variant: null,
+        precision: null,
+        quantizations: null,
+        tools: [{ type: 'parallel:search', parameters: { max_uses: 2 } }],
+      }
+    },
+    onRecord: (entry) => records.push(entry),
+  })
+
+  const first = await fetch(`${address.origin}/t/rp/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer sk-rp' },
+    body: JSON.stringify({
+      model: 'acme/large',
+      prompt_cache_key: 'rp-session-body',
+      tools: [{ type: 'function', function: { name: 'f' } }],
+    }),
+  })
+  assert.equal(first.status, 200)
+  await first.text()
+  assert.equal(first.headers.get('x-oorp-provider'), 'routerplus')
+  assert.equal(first.headers.get('x-oorp-target'), 'rp')
+
+  const second = await fetch(`${address.origin}/t/rp/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-id': 'client-session' },
+    body: JSON.stringify({ model: 'acme/large', prompt_cache_key: 'ignored-body-key' }),
+  })
+  assert.equal(second.status, 200)
+  await second.text()
+
+  assert.deepEqual(providerArgs, ['routerplus', 'routerplus'])
+  assert.equal(seen[0].headers['x-session-id'], 'rp-session-body')
+  assert.equal(seen[1].headers['x-session-id'], 'client-session', 'a client-supplied Session header is never replaced')
+  assert.deepEqual(seen[0].body.provider, {
+    sort: 'price',
+    allow_fallbacks: false,
+    require_parameters: true,
+    max_price: { prompt: 2 },
+  })
+  assert.deepEqual(seen[0].body.tools, [
+    { type: 'function', function: { name: 'f' } },
+    { type: 'parallel:search', parameters: { max_uses: 2 } },
+  ])
+  assert.equal('service_tier' in seen[0].body, false)
+
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(records.length, 2)
+  const record = records[0]
+  assert.equal(record.providerKind, 'routerplus')
+  assert.equal(record.provider, 'routerplus')
+  assert.equal(record.providerName, 'AcmeCloud')
+  assert.equal(record.genId, 'req-rp-42')
+  assert.equal(record.attempts, 2)
+  assert.equal(record.servedBy, 'acme-east-1')
+  assert.equal(record.upstreamModel, 'acme/large-2026')
+  assert.deepEqual(record.droppedParams, ['temperature', 'top_p'])
+  assert.equal(record.routeRole, 'primary')
+  assert.equal(record.dedicatedEndpoint, 'true')
+  assert.equal(record.autoCache, 'hit')
+  assert.equal(record.remainingRpm, 41)
+  assert.equal(record.remainingTpm, 9500)
+  assert.equal(record.errorOrigin, 'upstream')
+  assert.equal(record.errorCode, null)
+  assert.equal(record.serverToolCalls, 3)
+  assert.equal(record.costUsd, 0.003)
+})
+
+test('the global provider kind controls RouterPlus behavior and leaves OpenRouter alone', async () => {
+  /** @type {http.IncomingHttpHeaders[]} */
+  const headers = []
+  const gateway = await startServer(async (req, res) => {
+    headers.push(req.headers)
+    await readRequestBody(req)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+
+  const rp = await startRelay(gateway.origin, { '/v1': null }, {
+    provider: 'routerplus',
+    resolveSessionRecipe: (_session, _model, provider) => ({ provider, preset: 'auto' }),
+  })
+  const rpResponse = await fetch(`${rp.address.origin}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'acme/large', prompt_cache_key: 'global-rp-session' }),
+  })
+  assert.equal(rpResponse.status, 200)
+  assert.equal(rpResponse.headers.get('x-oorp-provider'), 'routerplus')
+  assert.equal(headers[0]['x-session-id'], 'global-rp-session')
+
+  const or = await startRelay(gateway.origin, { '/v1': null })
+  const orResponse = await fetch(`${or.address.origin}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-session-affinity': 'aff-1' },
+    body: JSON.stringify({ model: 'acme/large', prompt_cache_key: 'global-or-session' }),
+  })
+  assert.equal(orResponse.status, 200)
+  assert.equal(orResponse.headers.get('x-oorp-provider'), 'openrouter')
+  assert.equal(headers[1]['x-session-id'], undefined, 'OpenRouter requests are never given a Session header')
+  assert.equal(headers[1]['x-session-affinity'], 'aff-1')
+})
+
+test('a RouterPlus response missing cost or provider is filled from its generation audit', async () => {
+  /** @type {Array<Record<string, any>>} */
+  const records = []
+  /** @type {Array<{ url: string, authorization: string | undefined }>} */
+  const lookups = []
+  const gateway = await startServer(async (req, res) => {
+    if ((req.url ?? '').startsWith('/v1/generation')) {
+      lookups.push({ url: req.url ?? '', authorization: req.headers.authorization })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        request_id: 'req-rp-77',
+        attempts: [
+          {
+            attempt: 1,
+            outcome: 'completed',
+            deployment: 'AcmeCloud',
+            provider: 'acme',
+            model: 'acme/large-2026',
+            cost_usd: 0.0042,
+            tokens: { input: 12, cached: 3, cache_write: 1, output: 4, reasoning: 2 },
+            server_tool_use: { web_search: 2, web_fetch: 1 },
+            server_tool_fee_usd: 0.0005,
+          },
+        ],
+      }))
+      return
+    }
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'x-request-id': 'req-rp-77',
+    })
+    res.end(JSON.stringify({ usage: { prompt_tokens: 12, completion_tokens: 4 } }))
+  })
+
+  const relay = createRelay({
+    host: '127.0.0.1',
+    port: 0,
+    portFallback: false,
+    upstream: gateway.origin,
+    routes: { '/v1': null },
+    resolveTarget: () => ({ upstream: `${gateway.origin}/v1`, tier: null, provider: 'routerplus' }),
+    onRecord: (entry) => records.push(entry),
+  })
+  const address = await relay.start()
+  cleanups.push(() => relay.stop())
+
+  const response = await fetch(`${address.origin}/t/rp/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer sk-rp' },
+    body: JSON.stringify({ model: 'acme/large' }),
+  })
+  assert.equal(response.status, 200)
+  await response.text()
+  await new Promise((resolve) => setTimeout(resolve, 120))
+
+  const record = records.at(-1)
+  assert.ok(record, 'the request was recorded')
+  assert.equal(record.genId, 'req-rp-77')
+  assert.equal(record.costUsd, 0.0042)
+  assert.equal(record.providerName, 'AcmeCloud')
+  assert.equal(record.servedModel, 'acme/large-2026')
+  assert.equal(record.cacheReadTokens, 3)
+  assert.equal(record.cacheWriteTokens, 1)
+  assert.equal(record.reasoningTokens, 2)
+  assert.equal(record.attempts, 1)
+  assert.equal(record.serverToolCalls, 3)
+  assert.equal(record.serverToolCostUsd, 0.0005)
+  assert.equal(record.promptTokens, 12, 'body token counts are never overwritten')
+  assert.equal(record.completionTokens, 4)
+  assert.equal(lookups.length, 1)
+  assert.equal(lookups[0].url, '/v1/generation?id=req-rp-77')
+  assert.equal(lookups[0].authorization, 'Bearer sk-rp')
+})
+
+test('the RouterPlus generation lookup is skipped when cost, provider and a single attempt are known', async () => {
+  /** @type {Array<Record<string, any>>} */
+  const records = []
+  /** @type {string[]} */
+  const lookups = []
+  const gateway = await startServer(async (req, res) => {
+    if ((req.url ?? '').startsWith('/v1/generation')) {
+      lookups.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{}')
+      return
+    }
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'x-request-id': 'req-rp-skip',
+      'x-tm-provider': 'HeaderCloud',
+      'x-tm-attempts': '1',
+    })
+    res.end(JSON.stringify({ usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0.002 } }))
+  })
+
+  const relay = createRelay({
+    host: '127.0.0.1',
+    port: 0,
+    portFallback: false,
+    upstream: gateway.origin,
+    routes: { '/v1': null },
+    resolveTarget: () => ({ upstream: `${gateway.origin}/v1`, tier: null, provider: 'routerplus' }),
+    onRecord: (entry) => records.push(entry),
+  })
+  const address = await relay.start()
+  cleanups.push(() => relay.stop())
+
+  const response = await fetch(`${address.origin}/t/rp/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer sk-rp' },
+    body: JSON.stringify({ model: 'acme/large' }),
+  })
+  assert.equal(response.status, 200)
+  await response.text()
+  await new Promise((resolve) => setTimeout(resolve, 150))
+
+  const record = records.at(-1)
+  assert.ok(record)
+  assert.equal(record.costUsd, 0.002)
+  assert.equal(record.providerName, 'HeaderCloud')
+  assert.equal(record.attempts, 1)
+  assert.deepEqual(lookups, [], 'no lookup is made when nothing is missing')
+})
+
+test('a multi-attempt RouterPlus response still consults the generation audit', async () => {
+  /** @type {Array<Record<string, any>>} */
+  const records = []
+  /** @type {string[]} */
+  const lookups = []
+  const gateway = await startServer(async (req, res) => {
+    if ((req.url ?? '').startsWith('/v1/generation')) {
+      lookups.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        request_id: 'req-rp-multi',
+        attempts: [
+          { attempt: 1, outcome: 'error', cost_usd: 0 },
+          {
+            attempt: 2,
+            outcome: 'completed',
+            deployment: 'AuditCloud',
+            model: 'acme/large',
+            cost_usd: 0.003,
+            tokens: { input: 5, cached: 4, output: 2 },
+          },
+        ],
+      }))
+      return
+    }
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'x-request-id': 'req-rp-multi',
+      'x-tm-provider': 'HeaderCloud',
+      'x-tm-attempts': '2',
+    })
+    res.end(JSON.stringify({ usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0.002 } }))
+  })
+
+  const relay = createRelay({
+    host: '127.0.0.1',
+    port: 0,
+    portFallback: false,
+    upstream: gateway.origin,
+    routes: { '/v1': null },
+    resolveTarget: () => ({ upstream: `${gateway.origin}/v1`, tier: null, provider: 'routerplus' }),
+    onRecord: (entry) => records.push(entry),
+  })
+  const address = await relay.start()
+  cleanups.push(() => relay.stop())
+
+  const response = await fetch(`${address.origin}/t/rp/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer sk-rp' },
+    body: JSON.stringify({ model: 'acme/large' }),
+  })
+  assert.equal(response.status, 200)
+  await response.text()
+  await new Promise((resolve) => setTimeout(resolve, 120))
+
+  const record = records.at(-1)
+  assert.ok(record)
+  assert.equal(record.attempts, 2, 'the larger audit count is kept')
+  assert.equal(record.providerName, 'HeaderCloud', 'a provider from the header is never overwritten')
+  assert.equal(record.costUsd, 0.002, 'a cost from the body is never overwritten')
+  assert.equal(record.cacheReadTokens, 4, 'a missing field is filled from the audit')
+  assert.equal(lookups.length, 1)
+})
+
+test('a RouterPlus tier-shaped mount never writes OpenRouter service_tier', async () => {
+  /** @type {any} */
+  let received
+  const gateway = await startServer(async (req, res) => {
+    received = JSON.parse((await readRequestBody(req)).toString('utf8'))
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"ok":true}')
+  })
+  const { address } = await startRelay(gateway.origin, { '/v1': null }, {
+    resolveTarget: () => ({ upstream: gateway.origin, tier: null, provider: 'routerplus' }),
+  })
+  const response = await fetch(`${address.origin}/t/rp/flex/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-haiku-4-5' }),
+  })
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('x-oorp-provider'), 'routerplus')
+  assert.equal('service_tier' in received, false, 'the tier-shaped mount writes no service_tier')
+  assert.equal(response.headers.get('x-oorp-tier'), 'passthrough')
+})
+
+test('a zero-cost RouterPlus response still reads the audit to identify BYOK', async () => {
+  /** @type {Array<Record<string, any>>} */
+  const records = []
+  /** @type {string[]} */
+  const lookups = []
+  const gateway = await startServer(async (req, res) => {
+    if ((req.url ?? '').startsWith('/v1/generation')) {
+      lookups.push(req.url ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        request_id: 'req-rp-byok',
+        attempts: [{
+          attempt: 1,
+          deployment: 'openai',
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          outcome: 'completed',
+          cost_usd: 0,
+          billing_source: 'byok',
+          inference_cost_usd: null,
+          tokens: { input: 10, cached: 0, cache_write: 0, output: 4, reasoning: 0 },
+        }],
+      }))
+      return
+    }
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'x-request-id': 'req-rp-byok',
+      'x-tm-provider': 'openai',
+      'x-tm-attempts': '1',
+    })
+    res.end(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 4, cost: 0 } }))
+  })
+  const relay = createRelay({
+    host: '127.0.0.1',
+    port: 0,
+    portFallback: false,
+    upstream: gateway.origin,
+    routes: { '/v1': null },
+    resolveTarget: () => ({ upstream: `${gateway.origin}/v1`, tier: null, provider: 'routerplus' }),
+    onRecord: (entry) => records.push(entry),
+  })
+  const address = await relay.start()
+  cleanups.push(() => relay.stop())
+
+  const response = await fetch(`${address.origin}/t/rp/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer sk-rp' },
+    body: JSON.stringify({ model: 'gpt-4o-mini' }),
+  })
+  assert.equal(response.status, 200)
+  await response.text()
+  await new Promise((resolve) => setTimeout(resolve, 120))
+
+  const record = records.at(-1)
+  assert.ok(record)
+  assert.equal(record.costUsd, 0)
+  assert.equal(record.billingSource, 'byok')
+  assert.equal(record.inferenceCostUsd, null)
+  assert.equal(lookups.length, 1)
+})

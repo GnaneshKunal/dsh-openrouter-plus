@@ -943,12 +943,17 @@ test('normalizeTargets keeps only usable mounts', () => {
     },
   })
   assert.deepEqual(Object.keys(config.targets).sort(), ['acme-gw-9f3a', 'bad-tier', 'passthrough'])
-  assert.deepEqual(config.targets['acme-gw-9f3a'], { upstream: 'https://api.acme.dev/v1', tier: 'flex' })
+  assert.deepEqual(config.targets['acme-gw-9f3a'], {
+    upstream: 'https://api.acme.dev/v1',
+    tier: 'flex',
+    provider: 'openrouter',
+  })
   assert.equal(config.targets.passthrough.tier, null, 'no tier is a passthrough mount')
+  assert.equal(config.targets.passthrough.provider, 'openrouter', 'an unknown host keeps the legacy provider')
   assert.equal(config.targets['bad-tier'].tier, null, 'an unknown tier is not guessed at')
 })
 
-test('registers a target, attaches a provider, and detaches it again', async () => {
+test('registers a target, attaches a provider, and detaches it again', async (t) => {
   const port = await freePort()
   const editor = createFakeEditor([
     ownRow({ host: '127.0.0.1', port }),
@@ -962,6 +967,7 @@ test('registers a target, attaches a provider, and detaches it again', async () 
     }),
   ])
   const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  t.after(dispose)
   apply(ctx, { port, portFallback: false })
   const origin = `http://127.0.0.1:${port}`
 
@@ -982,10 +988,11 @@ test('registers a target, attaches a provider, and detaches it again', async () 
   assert.equal(registration.ok, true)
   assert.equal(registration.target.upstream, 'https://api.acme.dev/v1')
   assert.equal(registration.target.tier, null)
+  assert.equal(registration.target.provider, 'openrouter')
   assert.match(registration.target.id, /^[a-z0-9][a-z0-9_-]{0,31}$/)
   assert.equal(registration.baseURL, `${origin}/t/${registration.target.id}/v1`)
   assert.deepEqual(editor.rows[0].entry.options.config.targets, {
-    [registration.target.id]: { upstream: 'https://api.acme.dev/v1', tier: null },
+    [registration.target.id]: { upstream: 'https://api.acme.dev/v1', tier: null, provider: 'openrouter' },
   })
 
   // The same endpoint again is the same target: registering is idempotent.
@@ -1020,6 +1027,7 @@ test('registers a target, attaches a provider, and detaches it again', async () 
   assert.equal(snapshot.custom.length, 1)
   assert.equal(snapshot.custom[0].route, 'acme')
   assert.equal(snapshot.custom[0].tier, null)
+  assert.equal(snapshot.custom[0].provider, 'openrouter')
   assert.equal(snapshot.custom[0].baseURL, mount)
 
   // 3b. Re-attaching is idempotent and still pins no tier: a caller that echoes the mount
@@ -2799,7 +2807,14 @@ test('the server-tools catalog resolves a provider row key through the credentia
   })
   await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
   const editor = createFakeEditor([
-    ownRow({ host: '127.0.0.1', port, upstream: `http://127.0.0.1:${upstreamPort}/v1` }),
+    ownRow({
+      host: '127.0.0.1',
+      port,
+      upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+      targets: {
+        up: { upstream: `http://127.0.0.1:${upstreamPort}/v1`, tier: null, provider: 'openrouter' },
+      },
+    }),
     piAiRow({
       routerplus: {
         api: 'openai-completions',
@@ -3038,4 +3053,799 @@ test('the plugin tells a live Agent about selected server tools', async (t) => {
   const cleared = agents.get('s1').messages
   assert.equal(cleared.length, 2)
   assert.match(cleared[1].content[0].text, /no longer selected/)
+})
+
+/* ── RouterPlus as a second provider ─────────────────────────────────────── */
+
+const ROUTERPLUS_CATALOG = {
+  models: [
+    {
+      id: 'claude-haiku-4-5',
+      display_name: 'Claude Haiku 4.5',
+      output_modalities: ['text'],
+      providers: [
+        {
+          id: 'anthropic',
+          name: 'Anthropic',
+          dialect: 'anthropic',
+          prompt_logging: 'retained',
+          pricing_usd_per_million: { prompt: '1', cached_prompt: '0.1', completion: '5' },
+        },
+        {
+          id: 'openai',
+          name: 'OpenAI',
+          dialect: 'openai',
+          prompt_logging: 'none',
+          pricing_usd_per_million: { prompt: '0.8', completion: '4' },
+        },
+      ],
+      served_by: [
+        { id: 'anthropic', name: 'Anthropic', zdr: false, routes: [{ via: 'anthropic', direct: true }] },
+        { id: 'openai', name: 'OpenAI', zdr: true, routes: [{ via: 'openai', direct: true }] },
+      ],
+      context_length: 200000,
+      max_output_tokens: 64000,
+      pricing_usd_per_million: { prompt: '1', cached_prompt: '0.1', completion: '5' },
+    },
+    {
+      id: 'deepseek/deepseek-v4.1-flash-1214',
+      display_name: 'DeepSeek V4.1 Flash 1214',
+      output_modalities: ['text'],
+      providers: [
+        {
+          id: 'deepinfra',
+          name: 'DeepInfra',
+          dialect: 'openai',
+          prompt_logging: 'none',
+          pricing_usd_per_million: { prompt: '0.1', completion: '0.3' },
+        },
+      ],
+      served_by: [{ id: 'deepinfra', name: 'DeepInfra', zdr: false, routes: [{ via: 'deepinfra', direct: true }] }],
+      context_length: 1040000,
+      max_output_tokens: 943718,
+      pricing_usd_per_million: { prompt: '0.1', completion: '0.3' },
+    },
+    {
+      id: 'gpt-image-2',
+      display_name: 'GPT Image 2',
+      output_modalities: ['image'],
+      providers: [{ id: 'openai', name: 'OpenAI', dialect: 'openai', prompt_logging: 'none', pricing_usd_per_million: {} }],
+      served_by: [],
+      context_length: null,
+      max_output_tokens: null,
+    },
+  ],
+}
+
+const ROUTERPLUS_TOOLS = {
+  tools: [
+    { id: 'tako-search', name: 'Tako Search', provider: 'tako', kind: 'server_tool', call: 'tako:search', prices: [{ usd: '0.007', unit: 'call' }], free: false, docs: 'https://app.routerplus.com/docs/tako-search' },
+    { id: 'parallel-search', name: 'Parallel Search', provider: 'parallel', kind: 'server_tool', call: 'parallel:search', prices: [{ usd: '0.001', unit: 'call' }], free: true, docs: 'https://app.routerplus.com/docs/parallel-search' },
+    { id: 'parallel-research', name: 'Parallel Research', provider: 'parallel', kind: 'server_tool', call: 'parallel:research', prices: [{ usd: '0.01', unit: 'call' }], free: false, docs: 'https://app.routerplus.com/docs/parallel-research' },
+    { id: 'parallel-tasks', name: 'Parallel Task runs', provider: 'parallel', kind: 'route', call: 'POST /v1/parallel/tasks/runs', prices: [], free: false },
+  ],
+}
+
+/** Redirect the two public RouterPlus catalog reads to fixtures; everything else is real. */
+function stubRouterPlusPublic(t, { catalog = ROUTERPLUS_CATALOG, tools = ROUTERPLUS_TOOLS } = {}) {
+  const realFetch = globalThis.fetch
+  let modelsHits = 0
+  let toolsHits = 0
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (url === 'https://app.routerplus.com/api/models.json') {
+      modelsHits += 1
+      return new Response(JSON.stringify(catalog), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (url === 'https://app.routerplus.com/api/tools.json') {
+      toolsHits += 1
+      return new Response(JSON.stringify(tools), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return realFetch(input, init)
+  }
+  t.after(() => {
+    globalThis.fetch = realFetch
+  })
+  return { modelsHits: () => modelsHits, toolsHits: () => toolsHits }
+}
+
+/** Boot a plugin with an editor row and a credential resolver. */
+async function bootEditorPlugin(t, { port, config = {}, providers = {}, credentials = {} }) {
+  const editor = createFakeEditor([ownRow({ host: '127.0.0.1', port, ...config }), piAiRow(providers)])
+  const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  t.after(dispose)
+  const realGet = ctx.get
+  ctx.get = (name) => (name === 'credentials'
+    ? {
+        resolve: async (ref) => (Object.hasOwn(credentials, ref) ? { value: credentials[ref] } : undefined),
+      }
+    : realGet(name))
+  apply(ctx, editor.rows[0].entry.options.config)
+  const origin = `http://127.0.0.1:${port}`
+  await waitFor(async () => {
+    try {
+      return (await fetch(`${origin}/__openrouter-plus/health`)).ok
+    } catch {
+      return false
+    }
+  })
+  return { origin, editor, port }
+}
+
+test('normalizeConfig records provider kinds and RouterPlus defaults', () => {
+  const defaults = normalizeConfig(undefined)
+  assert.equal(defaults.provider, 'openrouter')
+  assert.deepEqual(defaults.routerplus, {
+    defaultPreset: 'auto',
+    maxPrice: null,
+    serverTools: { default: [], parameters: {} },
+  })
+
+  const detected = normalizeConfig({
+    upstream: 'https://api-in.routerplus.com/v1',
+    targets: {
+      rp: { upstream: 'https://api.routerplus.com/v1' },
+      or: { upstream: 'https://openrouter.ai/api/v1' },
+      custom: { upstream: 'https://gateway.example/v1', provider: 'routerplus', tier: 'flex' },
+    },
+  })
+  assert.equal(detected.provider, 'routerplus', 'the global upstream detects a RouterPlus host')
+  assert.equal(detected.targets.rp.provider, 'openrouter', 'a legacy target without provider stays on OpenRouter')
+  assert.equal(detected.targets.rp.tier, null, 'a target without a tier is a passthrough mount')
+  assert.equal(detected.targets.or.provider, 'openrouter')
+  assert.equal(detected.targets.custom.provider, 'routerplus', 'an explicit provider wins over the domain')
+  assert.equal(detected.targets.custom.tier, null)
+
+  const explicitTarget = normalizeConfig({
+    targets: { rp: { upstream: 'https://api.routerplus.com/v1', provider: 'routerplus' } },
+  })
+  assert.equal(explicitTarget.targets.rp.provider, 'routerplus')
+  assert.equal(explicitTarget.targets.rp.tier, null)
+
+  const explicit = normalizeConfig({ provider: 'routerplus', upstream: 'https://proxy.example/v1' })
+  assert.equal(explicit.provider, 'routerplus')
+})
+
+test('targets detect RouterPlus from the domain and allow a provider switch', async (t) => {
+  const port = await freePort()
+  const editor = createFakeEditor([
+    ownRow({ host: '127.0.0.1', port }),
+    piAiRow({
+      routerplus: {
+        displayName: 'RouterPlus',
+        api: 'openai-completions',
+        apiKeyEnv: 'ROUTERPLUS_KEY',
+        baseURL: 'https://api.routerplus.com/v1',
+        models: [{ id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' }],
+      },
+    }),
+  ])
+  const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  t.after(dispose)
+  apply(ctx, { port, portFallback: false })
+  const origin = `http://127.0.0.1:${port}`
+  await waitFor(async () => {
+    try {
+      return (await fetch(`${origin}/__openrouter-plus/health`)).ok
+    } catch {
+      return false
+    }
+  })
+
+  const registered = await (await postJson(`${origin}/__openrouter-plus/targets/register`, {
+    upstream: 'https://api.routerplus.com/v1',
+  })).json()
+  assert.equal(registered.target.provider, 'routerplus')
+  assert.equal(registered.target.tier, null)
+
+  const switched = await (await postJson(`${origin}/__openrouter-plus/targets/register`, {
+    id: registered.target.id,
+    upstream: 'https://api.routerplus.com/v1',
+    provider: 'openrouter',
+  })).json()
+  assert.equal(switched.target.provider, 'openrouter')
+  assert.equal(editor.rows[0].entry.options.config.targets[registered.target.id].provider, 'openrouter')
+
+  const attached = await (await postJson(`${origin}/__openrouter-plus/routes/attach`, {
+    route: 'routerplus',
+    upstream: 'https://api.routerplus.com/v1',
+    provider: 'routerplus',
+  })).json()
+  assert.equal(attached.target.provider, 'routerplus')
+  assert.equal(editor.rows[0].entry.options.config.targets[registered.target.id].provider, 'routerplus')
+  assert.equal(editor.rows[1].entry.options.config.providers.routerplus.baseURL, `${origin}/t/${registered.target.id}/v1`)
+})
+
+test('RouterPlus routing control API validates and persists Session choices and defaults', async (t) => {
+  const stub = stubRouterPlusPublic(t)
+  const port = await freePort()
+  const config = {
+    routerplus: {
+      serverTools: { default: ['tako:search'], parameters: {} },
+    },
+  }
+  const { origin, editor } = await bootEditorPlugin(t, { port, config })
+  const routingUrl = `${origin}/__openrouter-plus/routerplus/routing`
+
+  const cold = await (await fetch(`${routingUrl}?session=s1&model=claude-haiku-4-5`)).json()
+  assert.equal(cold.preset, 'auto')
+  assert.equal(stub.modelsHits(), 0, 'a cold routing GET does not wait on the public catalog')
+
+  const written = await postJson(routingUrl, {
+    session: 's1',
+    model: 'claude-haiku-4-5',
+    preset: 'nofallback',
+    pin: 'anthropic',
+    maxPrice: { prompt: 3, completion: 15 },
+  })
+  assert.equal(written.status, 200)
+  const state = await written.json()
+  assert.equal(state.provider, 'routerplus')
+  assert.equal(state.preset, 'nofallback')
+  assert.deepEqual(state.pin, { tag: 'anthropic', name: 'Anthropic' })
+  assert.deepEqual(state.maxPrice, { prompt: 3, completion: 15 })
+  assert.deepEqual(state.presets, ['auto', 'cheapest', 'nofallback', 'strict'])
+  assert.equal(state.default.preset, 'auto')
+  assert.deepEqual(state.providers.map((provider) => provider.tag), ['anthropic', 'openai'])
+
+  const read = await (await fetch(`${routingUrl}?session=s1&model=claude-haiku-4-5`)).json()
+  assert.equal(read.preset, 'nofallback')
+  assert.deepEqual(read.pin, { tag: 'anthropic', name: 'Anthropic' })
+
+  const savedDefault = await postJson(`${origin}/__openrouter-plus/routerplus/routing/default`, {
+    preset: 'cheapest',
+    maxPrice: { completion: 20 },
+  })
+  assert.equal(savedDefault.status, 200)
+  assert.deepEqual((await savedDefault.json()).default, { preset: 'cheapest', maxPrice: { completion: 20 } })
+  assert.equal(editor.rows[0].entry.options.config.routerplus.defaultPreset, 'cheapest')
+  assert.deepEqual(editor.rows[0].entry.options.config.routerplus.maxPrice, { completion: 20 })
+  assert.deepEqual(editor.rows[0].entry.options.config.routerplus.serverTools.default, ['tako:search'])
+
+  const cleared = await (await postJson(routingUrl, {
+    session: 's1',
+    model: 'claude-haiku-4-5',
+    preset: null,
+    pin: null,
+    maxPrice: null,
+  })).json()
+  assert.equal(cleared.preset, 'cheapest', 'a cleared Session inherits the saved default')
+  assert.equal(cleared.pin, null)
+  assert.equal(cleared.maxPrice, null)
+
+  assert.equal((await postJson(routingUrl, { session: 's1', preset: 'turbo' })).status, 400)
+  assert.equal((await postJson(routingUrl, { session: 's1', maxPrice: { prompt: -1 } })).status, 400)
+  const byokPin = await postJson(routingUrl, {
+    session: 's1',
+    model: 'claude-haiku-4-5',
+    pin: 'azure',
+  })
+  assert.equal(byokPin.status, 200, 'a BYOK profile label is accepted even when the catalog does not list it')
+  assert.deepEqual((await byokPin.json()).pin, { tag: 'azure', name: 'azure' })
+  const unknownPin = await postJson(routingUrl, {
+    session: 's1',
+    model: 'claude-haiku-4-5',
+    pin: 'not-a-provider',
+  })
+  assert.equal(unknownPin.status, 404)
+
+  const targets = await (await fetch(`${origin}/__openrouter-plus/targets`)).json()
+  assert.equal(targets.providers.routerplus.default, 'cheapest')
+  assert.deepEqual(targets.providers.routerplus.maxPrice, { completion: 20 })
+})
+
+test('RouterPlus provider listing returns catalog rows without OpenRouter-only facts', async (t) => {
+  stubRouterPlusPublic(t)
+  const origin = await bootPlugin(t)
+  const answer = await (await fetch(`${origin}/__openrouter-plus/providers?provider=routerplus&model=claude-haiku-4-5`)).json()
+  assert.equal(answer.ok, true)
+  assert.equal(answer.provider, 'routerplus')
+  assert.deepEqual(answer.providers.map((row) => row.tag), ['anthropic', 'openai'])
+  const anthropic = answer.providers[0]
+  assert.equal(anthropic.inputPrice, 1)
+  assert.equal(anthropic.outputPrice, 5)
+  assert.equal(anthropic.cacheReadPrice, 0.1)
+  assert.equal(anthropic.promptLogging, 'retained')
+  assert.equal(anthropic.zdr, false)
+  assert.equal(anthropic.precision, 'unknown')
+  assert.equal(anthropic.latency, null)
+  assert.equal(anthropic.throughput, null)
+  assert.equal(answer.providers[1].zdr, true)
+  assert.deepEqual(answer.groups, [{ id: 'standard', tags: ['anthropic', 'openai'] }])
+
+  const dated = await (await fetch(`${origin}/__openrouter-plus/providers?provider=routerplus&model=claude-haiku-4-5-20251001`)).json()
+  assert.deepEqual(dated.providers.map((row) => row.tag), ['anthropic', 'openai'], 'a dated id matches its family')
+
+  const missing = await (await fetch(`${origin}/__openrouter-plus/providers?provider=routerplus&model=not-a-model`)).json()
+  assert.equal(missing.ok, true)
+  assert.deepEqual(missing.providers, [])
+  assert.match(missing.error, /not in the RouterPlus public catalog/)
+  assert.equal((await fetch(`${origin}/__openrouter-plus/providers?provider=routerplus`)).status, 400)
+})
+
+test('RouterPlus model sync merges the public catalog and adds bare ids', async (t) => {
+  stubRouterPlusPublic(t)
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  let seenAuthorization = null
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      seenAuthorization = req.headers.authorization
+      if (req.headers.authorization !== 'Bearer rp-key') {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        res.end('{}')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        object: 'list',
+        data: [
+          { id: 'claude-haiku-4-5', object: 'model', owned_by: 'anthropic', architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
+          { id: 'deepseek/deepseek-v4.1-flash-1214', object: 'model', owned_by: 'deepinfra', architecture: { input_modalities: ['text'], output_modalities: ['text'] } },
+          { id: 'gpt-image-2', object: 'model', owned_by: 'openai', architecture: { input_modalities: ['text'], output_modalities: ['image'] } },
+          { id: 'rp-haiku-4-5', object: 'model', owned_by: 'anthropic', canonical_slug: 'claude-haiku-4-5', architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
+        ],
+      }))
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => {
+      upstream.closeAllConnections?.()
+      upstream.close(() => resolve(undefined))
+    })
+  })
+
+  const { origin, editor } = await bootEditorPlugin(t, {
+    port,
+    config: {
+      targets: {
+        rp: { upstream: `http://127.0.0.1:${upstreamPort}/v1`, tier: null, provider: 'routerplus' },
+      },
+    },
+    providers: {
+      routerplus: {
+        displayName: 'RouterPlus',
+        api: 'openai-completions',
+        apiKeyEnv: 'ROUTERPLUS_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/rp/v1`,
+        models: [{ id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' }],
+      },
+    },
+    credentials: { ROUTERPLUS_KEY: 'rp-key' },
+  })
+
+  const listing = await (await fetch(`${origin}/__openrouter-plus/models?route=routerplus`)).json()
+  assert.equal(seenAuthorization, 'Bearer rp-key')
+  assert.equal(listing.provider, 'routerplus')
+  assert.deepEqual(listing.models.map((model) => model.id), ['claude-haiku-4-5', 'deepseek/deepseek-v4.1-flash-1214'])
+  const haiku = listing.models.find((model) => model.id === 'claude-haiku-4-5')
+  assert.equal(haiku.contextWindow, 200000)
+  assert.equal(haiku.maxTokens, 64000)
+  assert.deepEqual(haiku.input, ['image'])
+  assert.equal(haiku.inRoute, true)
+  assert.equal('pricing' in haiku, false, 'route entries stay DSH-safe')
+
+  const added = await postJson(`${origin}/__openrouter-plus/models/add`, {
+    route: 'routerplus',
+    models: ['deepseek/deepseek-v4.1-flash-1214'],
+  })
+  assert.equal(added.status, 200)
+  const models = editor.rows[1].entry.options.config.providers.routerplus.models
+  assert.equal(models.length, 2)
+  const deepseek = models.find((model) => model.id === 'deepseek/deepseek-v4.1-flash-1214')
+  assert.equal(deepseek.contextWindow, 1040000)
+  assert.equal(deepseek.maxTokens, 943718)
+})
+
+test('RouterPlus server tools catalog, Session choice and config stay separate from OpenRouter', async (t) => {
+  stubRouterPlusPublic(t)
+  const port = await freePort()
+  const config = {
+    serverTools: { default: ['openrouter:web_search'], parameters: { 'openrouter:web_search': { engine: 'parallel' } } },
+    routerplus: { serverTools: { default: [], parameters: {} } },
+  }
+  const { origin, editor } = await bootEditorPlugin(t, { port, config })
+  const toolsUrl = `${origin}/__openrouter-plus/server-tools`
+
+  const fresh = await (await fetch(`${toolsUrl}?provider=routerplus&session=s1`)).json()
+  assert.equal(fresh.provider, 'routerplus')
+  assert.deepEqual(fresh.catalog.map((tool) => tool.id), ['tako:search', 'parallel:search', 'parallel:research'])
+  assert.deepEqual(fresh.default, [])
+
+  const chosen = await (await postJson(toolsUrl, {
+    session: 's1',
+    provider: 'routerplus',
+    tools: ['tako:search'],
+  })).json()
+  assert.deepEqual(chosen.effective, ['tako:search'])
+  assert.equal((await postJson(toolsUrl, {
+    session: 's1',
+    provider: 'routerplus',
+    tools: ['openrouter:web_search'],
+  })).status, 400, 'an OpenRouter tool id is refused on RouterPlus')
+
+  const saved = await postJson(`${origin}/__openrouter-plus/server-tools/config`, {
+    provider: 'routerplus',
+    serverTools: {
+      default: ['parallel:search'],
+      parameters: { 'parallel:search': { max_uses: 3, mode: 'advanced' } },
+    },
+  })
+  assert.equal(saved.status, 200)
+  assert.deepEqual(editor.rows[0].entry.options.config.routerplus.serverTools.default, ['parallel:search'])
+  assert.deepEqual(editor.rows[0].entry.options.config.routerplus.serverTools.parameters['parallel:search'], {
+    max_uses: 3,
+    mode: 'advanced',
+  })
+  assert.deepEqual(editor.rows[0].entry.options.config.serverTools.default, ['openrouter:web_search'])
+
+  const inherited = await (await fetch(`${toolsUrl}?provider=routerplus&session=s2`)).json()
+  assert.deepEqual(inherited.effective, ['parallel:search'])
+  assert.deepEqual(inherited.parameters['parallel:search'], { max_uses: 3, mode: 'advanced' })
+})
+
+test('RouterPlus usage endpoint reads balance and limits with the route key', async (t) => {
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  let seenAuthorization = null
+  const upstream = http.createServer((req, res) => {
+    seenAuthorization = req.headers.authorization
+    if (req.headers.authorization !== 'Bearer rp-key') {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      res.end('{}')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (req.url === '/v1/usage') {
+      res.end(JSON.stringify({
+        balance_usd: 12.5,
+        credited_usd: 20,
+        spent_usd: 7.5,
+        recent_attempts: [
+          {
+            request_id: 'req-1',
+            deployment: 'anthropic',
+            model: 'claude-haiku-4-5',
+            outcome: 'completed',
+            input_tokens: 100,
+            output_tokens: 20,
+            cost_usd: 0.0002,
+            billing_source: 'house',
+            at: '2026-12-29T10:00:00Z',
+          },
+        ],
+      }))
+      return
+    }
+    if (req.url === '/v1/limits?model=claude-haiku-4-5') {
+      res.end(JSON.stringify({ rpm: 300, max_output_tokens: 64000 }))
+      return
+    }
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => {
+      upstream.closeAllConnections?.()
+      upstream.close(() => resolve(undefined))
+    })
+  })
+
+  const { origin } = await bootEditorPlugin(t, {
+    port,
+    config: {
+      targets: {
+        rp: { upstream: `http://127.0.0.1:${upstreamPort}/v1`, tier: null, provider: 'routerplus' },
+      },
+    },
+    providers: {
+      routerplus: {
+        displayName: 'RouterPlus',
+        api: 'openai-completions',
+        apiKeyEnv: 'ROUTERPLUS_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/rp/v1`,
+        models: [{ id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' }],
+      },
+    },
+    credentials: { ROUTERPLUS_KEY: 'rp-key' },
+  })
+
+  const answer = await (await fetch(`${origin}/__openrouter-plus/routerplus/usage?route=routerplus&model=claude-haiku-4-5`)).json()
+  assert.equal(answer.ok, true)
+  assert.equal(answer.provider, 'routerplus')
+  assert.equal(answer.balanceUsd, 12.5)
+  assert.equal(answer.creditedUsd, 20)
+  assert.equal(answer.spentUsd, 7.5)
+  assert.equal(answer.recentAttempts.length, 1)
+  assert.equal(answer.recentAttempts[0].requestId, 'req-1')
+  assert.equal(answer.recentAttempts[0].costUsd, 0.0002)
+  assert.equal(answer.limits.rpm, 300)
+  assert.equal(seenAuthorization, 'Bearer rp-key')
+})
+
+test('RouterPlus target applies routing, tools, session affinity and response telemetry', async (t) => {
+  stubRouterPlusPublic(t)
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  /** @type {Array<{ body: any, headers: any }>} */
+  const seen = []
+  let generationHits = 0
+  const upstream = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      const raw = await readRequestBody(req)
+      seen.push({ body: JSON.parse(raw), headers: req.headers })
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'x-request-id': 'req-1',
+        'x-tm-provider': 'anthropic',
+        'x-tm-attempts': '2',
+        'x-tm-dropped-params': 'seed, store',
+        'x-tm-route-role': 'fallback',
+        'x-tm-remaining-rpm': '99',
+        'x-tm-remaining-tpm': '1000',
+        'x-tm-server-tools': 'tako_search=1',
+      })
+      res.end(JSON.stringify({
+        id: 'chatcmpl-1',
+        object: 'chat.completion',
+        model: 'claude-haiku-4-5',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.0001 },
+      }))
+      return
+    }
+    if (req.method === 'GET' && req.url === '/v1/generation?id=req-1') {
+      generationHits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        request_id: 'req-1',
+        admission_events: [],
+        attempts: [
+          {
+            attempt: 1,
+            deployment: 'openai',
+            model: 'claude-haiku-4-5',
+            outcome: 'failed',
+            cost_usd: 0.00002,
+            tokens: { input: 10, cached: 0, cache_write: 0, output: 0, reasoning: 0 },
+          },
+          {
+            attempt: 2,
+            deployment: 'anthropic',
+            model: 'claude-haiku-4-5',
+            outcome: 'completed',
+            cost_usd: 0.0001,
+            billing_source: 'house',
+            inference_cost_usd: 0.0001,
+            tokens: { input: 10, cached: 0, cache_write: 0, output: 5, reasoning: 0 },
+          },
+        ],
+      }))
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => {
+      upstream.closeAllConnections?.()
+      upstream.close(() => resolve(undefined))
+    })
+  })
+
+  const { origin } = await bootEditorPlugin(t, {
+    port,
+    config: {
+      targets: {
+        rp: { upstream: `http://127.0.0.1:${upstreamPort}/v1`, tier: null, provider: 'routerplus' },
+      },
+    },
+    providers: {
+      routerplus: {
+        displayName: 'RouterPlus',
+        api: 'openai-completions',
+        apiKeyEnv: 'ROUTERPLUS_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/rp/v1`,
+        models: [{ id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' }],
+      },
+    },
+  })
+
+  await postJson(`${origin}/__openrouter-plus/server-tools/config`, {
+    provider: 'routerplus',
+    serverTools: { default: [], parameters: { 'tako:search': { max_uses: 2 } } },
+  })
+  assert.equal((await postJson(`${origin}/__openrouter-plus/server-tools`, {
+    session: 'sess-rp',
+    provider: 'routerplus',
+    tools: ['tako:search'],
+  })).status, 200)
+  const routed = await postJson(`${origin}/__openrouter-plus/routerplus/routing`, {
+    session: 'sess-rp',
+    model: 'claude-haiku-4-5',
+    preset: 'nofallback',
+    maxPrice: { prompt: 2, completion: 8 },
+  })
+  assert.equal(routed.status, 200)
+
+  const response = await fetch(`${origin}/t/rp/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer rp-key' },
+    body: JSON.stringify({
+      model: 'claude-haiku-4-5',
+      prompt_cache_key: 'sess-rp',
+      messages: [{ role: 'user', content: 'hi' }],
+    }),
+  })
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('x-oorp-provider'), 'routerplus')
+  assert.equal(response.headers.get('x-oorp-preset'), 'nofallback')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].headers['x-session-id'], 'sess-rp', 'the relay supplies RouterPlus cache affinity')
+  assert.deepEqual(seen[0].body.provider, { allow_fallbacks: false, max_price: { prompt: 2, completion: 8 } })
+  assert.deepEqual(seen[0].body.tools, [{ type: 'tako:search', parameters: { max_uses: 2 } }])
+
+  let row
+  await waitFor(async () => {
+    const status = await (await fetch(`${origin}/__openrouter-plus/status`)).json()
+    row = status.metrics.recent.find((entry) => entry.sessionId === 'sess-rp')
+    return row !== undefined
+  })
+  assert.ok(row, 'the request is recorded with its Session')
+  assert.equal(row.provider, 'routerplus')
+  assert.equal(row.providerName, 'anthropic')
+  assert.equal(row.attempts, 2)
+  assert.equal(row.routeRole, 'fallback')
+  assert.deepEqual(row.droppedParams, ['seed', 'store'])
+  assert.equal(row.remainingRpm, 99)
+  assert.equal(row.remainingTpm, 1000)
+  assert.equal(row.serverToolCalls, 1)
+  assert.equal(row.costUsd, 0.0001)
+  assert.equal(row.billingSource, 'house')
+  assert.equal(row.inferenceCostUsd, 0.0001)
+  assert.equal(generationHits, 1, 'multiple attempts trigger the generation audit')
+
+  // A provider pin subsumes sort/max_price: only the pinned provider and no fallback ride.
+  await postJson(`${origin}/__openrouter-plus/routerplus/routing`, {
+    session: 'sess-rp',
+    model: 'claude-haiku-4-5',
+    pin: 'anthropic',
+  })
+  const pinned = await fetch(`${origin}/t/rp/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer rp-key' },
+    body: JSON.stringify({
+      model: 'claude-haiku-4-5',
+      prompt_cache_key: 'sess-rp',
+      messages: [{ role: 'user', content: 'hi again' }],
+    }),
+  })
+  assert.equal(pinned.status, 200)
+  assert.equal(seen.length, 2)
+  assert.deepEqual(seen[1].body.provider, { only: ['anthropic'], allow_fallbacks: false })
+  await waitFor(() => generationHits === 2)
+})
+
+test('a provider switch keeps the target that owns the attached route', async (t) => {
+  const port = await freePort()
+  const { origin, editor } = await bootEditorPlugin(t, {
+    port,
+    config: {
+      targets: {
+        first: { upstream: 'https://api.routerplus.com/v1', tier: null, provider: 'openrouter' },
+        second: { upstream: 'https://api.routerplus.com/v1', tier: null, provider: 'openrouter' },
+      },
+    },
+    providers: {
+      routerplus: {
+        displayName: 'RouterPlus',
+        api: 'openai-completions',
+        baseURL: `http://127.0.0.1:${port}/t/second/v1`,
+        models: [],
+      },
+    },
+  })
+  const attached = await postJson(`${origin}/__openrouter-plus/routes/attach`, {
+    route: 'routerplus',
+    provider: 'routerplus',
+  })
+  assert.equal(attached.status, 200)
+  const body = await attached.json()
+  assert.equal(body.target.id, 'second')
+  assert.equal(body.target.provider, 'routerplus')
+  assert.equal(editor.rows[0].entry.options.config.targets.first.provider, 'openrouter', 'the other target is untouched')
+  assert.equal(editor.rows[0].entry.options.config.targets.second.provider, 'routerplus')
+})
+
+test('an omitted provider on /providers keeps the legacy OpenRouter listing', async (t) => {
+  const upstreamPort = await freePort()
+  let hits = 0
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/v1/models/a/b/endpoints') {
+      hits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        data: {
+          endpoints: [{
+            tag: 'acme/fp8',
+            provider_name: 'Acme',
+            quantization: 'fp8',
+            pricing: { prompt: '0.000001', completion: '0.000002' },
+          }],
+        },
+      }))
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => {
+      upstream.closeAllConnections?.()
+      upstream.close(() => resolve(undefined))
+    })
+  })
+  const origin = await bootPlugin(t, {
+    provider: 'routerplus',
+    upstream: `http://127.0.0.1:${upstreamPort}/v1`,
+  })
+  const answer = await (await fetch(`${origin}/__openrouter-plus/providers?model=a/b`)).json()
+  assert.equal(answer.provider, 'openrouter')
+  assert.equal(answer.providers[0].tag, 'acme/fp8')
+  assert.equal(hits, 1)
+})
+
+test('a relay-backed row with a missing target never spends its key on the global upstream', async (t) => {
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  /** @type {string | undefined} */
+  let seenAuthorization
+  const upstream = http.createServer((req, res) => {
+    seenAuthorization = req.headers.authorization
+    res.writeHead(401, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => {
+      upstream.closeAllConnections?.()
+      upstream.close(() => resolve(undefined))
+    })
+  })
+  const editor = createFakeEditor([
+    ownRow({ host: '127.0.0.1', port, upstream: `http://127.0.0.1:${upstreamPort}/v1` }),
+    piAiRow({
+      dangling: {
+        api: 'openai-completions',
+        apiKeyEnv: 'DANGLING_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/missing/v1`,
+        models: [],
+      },
+    }),
+  ])
+  const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  t.after(dispose)
+  const realGet = ctx.get
+  ctx.get = (name) => (name === 'credentials'
+    ? { resolve: async (ref) => (ref === 'DANGLING_KEY' ? { value: 'sk-dangling' } : undefined) }
+    : realGet(name))
+  apply(ctx, editor.rows[0].entry.options.config)
+  const origin = `http://127.0.0.1:${port}`
+  await waitFor(async () => {
+    try {
+      return (await fetch(`${origin}/__openrouter-plus/health`)).ok
+    } catch {
+      return false
+    }
+  })
+  const answer = await (await fetch(`${origin}/__openrouter-plus/server-tools?session=s1`)).json()
+  assert.equal(answer.ok, true)
+  assert.match(answer.catalogError, /401/)
+  assert.equal(seenAuthorization, undefined, 'no credential is sent without a registered target')
 })

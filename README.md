@@ -99,6 +99,14 @@ switching never mints a provider, a route or a model list.
   parameters, and adds a **Tools** cell to the composer chip so one Session can turn them on or
   off without touching the profile. The relay merges the chosen entries into the request's
   `tools` array beside your own function tools.
+- **RouterPlus as a second provider.** A provider row pointed at RouterPlus uses the same relay
+  and the same **Route through…** switch. Each target stores its own provider kind, defaulted from
+  the hostname (`api.routerplus.com` or `api-in.routerplus.com` → `routerplus`, `openrouter.ai` →
+  `openrouter`) and editable in the settings. RouterPlus Sessions get their own routing facet —
+  `Auto`, `Cheapest`, `No fallback`, `Strict parameters`, a provider pin and a price cap — plus
+  live model sync merged from the authenticated list and the public catalog, seven RouterPlus
+  server tools, balance and limit reads, and failover/dropped-parameter telemetry. OpenRouter
+  presets and precision floors stay OpenRouter-only. See [`docs/ROUTERPLUS.md`](docs/ROUTERPLUS.md).
 - **A default preset and precision floor for the profile** — the settings page sets what an
   unchosen Session inherits (and explains what every preset sends), plus the precision floor it
   starts on: `Any`, `No four-bit`, `Eight-bit up` or `Full width`, with a checkbox for endpoints
@@ -298,6 +306,34 @@ to the same target id, so ticking the box twice cannot fork the table or repoint
 > why a re-picked model loses hand-declared fields (tracked upstream as
 > [discussion #11097](https://github.com/deepseek-ai/deepseek-harness/discussions/11097)).
 
+### RouterPlus as a second provider
+
+Create or select a RouterPlus provider row with `baseURL: https://api.routerplus.com/v1` and a
+`tm_vk_…` key, then tick **Route through…** on its row. The strip detects `routerplus` from the
+hostname; its **Provider** select can override that for a custom gateway. One relay can serve an
+OpenRouter row and a RouterPlus row at the same time, each on its own `/t/<targetId>/v1` mount.
+Existing targets without a `provider` field keep the OpenRouter adapter until the switch is changed.
+
+In a RouterPlus Session, the composer chip carries **Routing**, **Provider** and **Tools**:
+
+- **Routing** offers `Auto`, `Cheapest`, `No fallback` and `Strict parameters`, plus a price cap.
+- **Provider** pins one RouterPlus provider route (`providers[].id` in the public catalog) or
+  returns to automatic routing.
+- **Tools** turns RouterPlus's `tako:search` and `parallel:*` server tools on or off for that
+  Session.
+
+**Settings → OpenRouter Plus → Server tools** has a provider selector for the two catalogs.
+The **Routing** tab keeps OpenRouter profile defaults; RouterPlus profile defaults live under the
+`routerplus` config block and the `/routerplus/routing/default` control route. **Sync live models…** on a
+RouterPlus row reads its authenticated model list, merges the public catalog's context windows,
+output limits and modalities, and filters to chat models. The route's balance, recent attempts and
+limits are available from the control API at
+`GET /__openrouter-plus/routerplus/usage?route=<route>&model=<model>`.
+
+OpenRouter's tier presets, precision floor, endpoint menu and `@preset` handling stay on
+OpenRouter rows. RouterPlus's wire contract and control endpoints are in
+[`docs/ROUTERPLUS.md`](docs/ROUTERPLUS.md).
+
 ### By hand
 
 Point any OpenAI-compatible provider route's `baseURL` at a mount:
@@ -395,6 +431,10 @@ row per provider — which is the same listing the composer's endpoint menu draw
 has the whole list, and answers the multi-instance question: which relay a command talks to when two
 profiles run at once, and why that is resolved from your provider rows rather than assumed to be
 `8791`.
+
+The terminal command's `preset`, `precision` and `provider` verbs remain OpenRouter-specific.
+RouterPlus Session routing and server tools are controlled from the Web UI and the
+`/routerplus/routing` control routes.
 
 `npm run smoke:tui` runs every read-only verb against a live relay and exits non-zero if any of them
 failed; `npm run smoke:tui -- --write` adds the preset write path.
@@ -710,19 +750,21 @@ curl -s http://127.0.0.1:8791/__openrouter-plus/status | jq .metrics.byTier
 | `host` | `127.0.0.1` | bind address — loopback only, deliberately |
 | `port` | `8791` | preferred port |
 | `portFallback` | `true` | fall forward to the next free port (the page probes 8791–8794) |
+| `provider` | detected from `upstream` (`openrouter`) | adapter kind for the global upstream: `openrouter` or `routerplus`. RouterPlus targets normally use `/t/<id>/v1` mounts instead |
 | `upstream` | `https://openrouter.ai/api/v1` | where requests are forwarded, no trailing slash |
 | `routes` | tier mounts | mount path → tier, for pinned URLs (`/flex/v1`); `null` tier is a pure passthrough. Accepted names are `default`, `flex`, `priority`, `ultrafast`, and the aliases `auto`/`scale` (both mean *no pin*) and `fast` (= `priority`). The per-session design needs only `/v1` |
 | `upstreamTimeoutMs` | `0` | `0` disables the upstream timeout (long SSE completions) |
 | `controlDiagnostics` | `false` | record control-API call timings and log each call that takes ≥1 s or fails. Off by default: the ring is 20 entries in memory and no disk either way, but this plugin also runs where RAM and metered I/O matter. On, `/status` gains `control: { slowMs, recent }` |
-| `generationLookup` | `true` | reconcile a response that did not name its provider or its bill against OpenRouter's generation record — one authenticated GET per affected request, after the response has been sent. `false` disables it |
+| `generationLookup` | `true` | reconcile a response that did not name its provider or its bill against that upstream's generation record — one authenticated GET per affected request, after the response has been sent. OpenRouter and RouterPlus use their own endpoints and parsers. `false` disables it |
 | `reasoningEfforts` | `false`-able map | levels written onto relay routes' models; `false` disables, omit for evidence-only |
 | `autoRepairReasoning` | boolean, default `true` | re-apply that fill whenever the profile changes, so editing a route's models cannot silently strip the effort selector |
 | `defaultPreset` | `none` | the preset an unchosen Session inherits; `none` pins nothing. A tier-era `defaultTier` is read forward onto the equivalent preset. Written by **Service tier preset for new sessions** on the settings page |
 | `precisionFloor` | `any` | the precision floor an unchosen Session inherits: a bare floor id (`any`, `no-four-bit`, `eight-bit-up`, `full-width`) or `{ floor, includeUnknown }`. `includeUnknown` says whether endpoints that declare no precision stay eligible; it follows the floor's own answer when omitted (on for the two middle floors, off for `full-width` and `any`). Written by **Precision floor for new sessions** on the settings page; a Session's own composer choice overrides it for that Session only |
-| `targets` | `{}` | extra endpoints served from `/t/<id>/…` mounts: `{ "<id>": { upstream } }`. Written by the switch; edit by hand only if you want one without a provider row |
+| `targets` | `{}` | extra endpoints served from `/t/<id>/…` mounts: `{ "<id>": { upstream, tier, provider } }`. `provider` defaults from the hostname (`routerplus.com` → `routerplus`, otherwise `openrouter`) and can be set explicitly. Written by the switch; edit by hand only if you want one without a provider row |
 | `usageWidget` | `{ enabled: true }` | draw the sidebar spend card. A bare `false` is accepted; hiding the card hides nothing else — the settings page still shows every number |
 | `userTracking` | `{ enabled: false }` | the optional `user` field sent on every relayed request: `{ enabled, id }`. Off by default. `enabled` means "there is an identifier to send" — a row that asks for it with no `id` reads as off and logs a warning at boot, because an empty string is not an identity. Turning it on in Settings → OpenRouter Plus generates `dsh-<32 hex>` and stores it here; a hand-written `id` is used verbatim (for example one registered through OpenRouter's external-users API), and turning the switch off keeps it so a re-enable sends the same value |
 | `serverTools` | `{ default: [], parameters: {} }` | OpenRouter server tools a new Session inherits (`default`: ids such as `openrouter:web_search`) and the `parameters` object each tool is sent with. Written by **Server tools** on the settings page; a Session's composer choice overrides the default for that Session only |
+| `routerplus` | `{ defaultPreset: auto, maxPrice: null, serverTools: { default: [], parameters: {} } }` | RouterPlus profile defaults: `defaultPreset` is `auto`, `cheapest`, `nofallback` or `strict`; `maxPrice` caps `prompt` and/or `completion` in USD per million; `serverTools` holds RouterPlus tool defaults (`tako:search`, `parallel:*`) and parameters. Session choices are memory-only |
 | `providerFacts` | all `true`, `percentiles: p50`, `sort: default` | which facts an endpoint row states (`precision`, `price`, `uptime`, `throughput`, `latency`), whether speed prints the median alone (`p50`) or with the tail (`p50p90`), and the order the list reads in: `default` (cheapest first), `throughput`, `latency`, `uptime`, `input`, `output`, `cacheRead`. Only an explicit `false` hides a fact, and an unknown sort reads as `default`. Written by **Provider list display** on the settings page; display only — the relay never reads it, and the menu's order is not `provider.sort` |
 
 ## Security model
@@ -733,10 +775,9 @@ curl -s http://127.0.0.1:8791/__openrouter-plus/status | jq .metrics.byTier
   written after them: the generation lookup (when a response omits its provider or its bill) and one
   endpoint-listing read per model per cache window, which is what puts latency and throughput in the
   provider menu. The **listing** read is refused when the request went to another upstream, so a key
-  belonging to one provider is not presented to another. The generation lookup is older and always
-  asks this plugin's configured `upstream`, whichever mount the request arrived on: a key belonging
-  to a third-party gateway is presented to OpenRouter only if that gateway answered with a
-  generation id (`gen-…` or `X-Generation-Id`).
+  belonging to one provider is not presented to another. The generation lookup and RouterPlus model
+  sync also use the upstream that actually received the request, and the last key is remembered per
+  upstream rather than globally. A key belonging to one provider is never presented to another.
 - **The control API rides the GUI's origin and fence.** It is mounted on the DSH web server, so it
   is reachable exactly where the GUI is and nowhere else, and every browser request passes the same
   Host/Origin check and session cookie the GUI's own API uses. Only a loopback request with no

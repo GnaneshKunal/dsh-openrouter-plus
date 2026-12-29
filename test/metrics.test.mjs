@@ -357,3 +357,54 @@ test('bySession sums spend per relayed session and recent rows carry the provide
   assert.ok(together, 'the recent ring keeps the provider that answered')
   assert.equal(together.sessionId, 'session-a')
 })
+
+test('provider kind and RouterPlus audit fields stay on recent rows and split totals', () => {
+  const metrics = createMetrics()
+  const now = Date.now()
+  metrics.record({
+    at: now,
+    provider: 'routerplus',
+    providerName: 'anthropic',
+    model: 'claude-haiku-4-5',
+    sessionId: 'session-rp',
+    promptTokens: 100,
+    completionTokens: 20,
+    costUsd: 0.0004,
+    attempts: 2,
+    servedBy: 'anthropic',
+    upstreamModel: 'claude-haiku-4-5-20251001',
+    droppedParams: ['seed', 'store'],
+    routeRole: 'fallback',
+    dedicatedEndpoint: 'acme/haiku',
+    autoCache: 'applied',
+    remainingRpm: 299,
+    remainingTpm: 999999,
+    errorCode: null,
+    errorOrigin: null,
+    billingSource: 'house',
+    inferenceCostUsd: 0.0004,
+    serverToolCalls: 1,
+  })
+  metrics.record({ at: now, provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash-1017', costUsd: 0.1 })
+
+  const snapshot = metrics.snapshot()
+  const row = snapshot.recent.find((entry) => entry.sessionId === 'session-rp')
+  assert.equal(row.provider, 'routerplus')
+  assert.equal(row.attempts, 2)
+  assert.equal(row.servedBy, 'anthropic')
+  assert.equal(row.upstreamModel, 'claude-haiku-4-5-20251001')
+  assert.deepEqual(row.droppedParams, ['seed', 'store'])
+  assert.equal(row.routeRole, 'fallback')
+  assert.equal(row.dedicatedEndpoint, 'acme/haiku')
+  assert.equal(row.autoCache, 'applied')
+  assert.equal(row.remainingRpm, 299)
+  assert.equal(row.remainingTpm, 999999)
+  assert.equal(row.billingSource, 'house')
+  assert.equal(row.inferenceCostUsd, 0.0004)
+  assert.equal(row.serverToolCalls, 1)
+  assert.equal(snapshot.byProvider.routerplus.requests, 1)
+  assert.equal(snapshot.byProvider.routerplus.costUsd, 0.0004)
+  assert.equal(snapshot.byProvider.openrouter.requests, 1)
+  assert.equal(snapshot.byProvider.openrouter.costUsd, 0.1)
+  assert.equal(snapshot.recent.find((entry) => entry.model === 'deepseek/deepseek-v4.1-flash-1017').provider, 'openrouter')
+})

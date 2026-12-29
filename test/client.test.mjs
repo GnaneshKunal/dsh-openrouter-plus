@@ -123,6 +123,9 @@ const {
   toolParamControl,
   serverToolsRows,
   ServerToolsPanel,
+  TierChip, ProviderRouteStrip, normalizeTargets, providerKindForRoute,
+  normalizeRouterPlusRoutingState, routerPlusRootCells, routerPlusRoutingRows,
+  routerPlusRoutingBody, routerPlusBadgeParts, parseMaxPriceInputs, toolsQuery, toolsConfigBody,
 } = module.__test
 
 /**
@@ -2238,4 +2241,69 @@ test('the Server tools panel renders its loading state and the tab is registered
   assert.equal(settingsTabIds.includes('tools'), true)
   assert.equal(dictionaries.en['settings.tab.tools'], 'Server tools')
   assert.equal(dictionaries.zh['settings.tab.tools'], '\u670d\u52a1\u5668\u5de5\u5177')
+})
+
+test('RouterPlus routing state and menu rows retain defaults, choice, and pin', () => {
+  const state = normalizeRouterPlusRoutingState({
+    ok: true, provider: 'routerplus', preset: 'cheapest', chosen: { preset: 'cheapest' },
+    default: { preset: 'auto', maxPrice: { prompt: 2 } }, presets: ['auto', 'cheapest'],
+    pin: { tag: 'provider-a', name: 'Provider A' }, maxPrice: { prompt: 1.5 },
+  })
+  assert.equal(state.chosenPreset, 'cheapest')
+  assert.deepEqual(state.pin, { tag: 'provider-a', name: 'Provider A' })
+  assert.deepEqual(state.maxPrice, { prompt: 1.5 })
+  const cells = routerPlusRootCells(en, { activePreset: state.preset, pin: state.pin, presetLabel: (id) => en('routerplus.preset.' + id), tools: { effective: [] } })
+  assert.deepEqual(cells.map((cell) => cell.facet), ['routing', 'provider', 'tools'])
+  assert.equal(cells[1].value, 'Provider A')
+  const rows = routerPlusRoutingRows(en, { defaultPreset: state.default.preset, chosenPreset: state.chosenPreset, presets: state.presets })
+  assert.deepEqual(rows.map((row) => row.value), ['', 'auto', 'cheapest'])
+  assert.equal(rows[2].selected, true)
+  assert.deepEqual(routerPlusBadgeParts(en, 'Cheapest', state.pin), { label: 'Cheapest', precision: '· Provider A' })
+  assert.equal(normalizeRouterPlusRoutingState({ ok: false }), null)
+  assert.deepEqual(routerPlusRoutingBody('s', 'model', { pin: null, preset: '', maxPrice: { prompt: 3 } }), { session: 's', model: 'model', pin: null, preset: null, maxPrice: { prompt: 3 } })
+})
+
+test('RouterPlus provider selection and tool requests remain isolated', () => {
+  const data = normalizeTargets({ sources: [{ key: 'rp', baseURL: 'https://router.plus/v1' }], custom: [{ id: 'one', route: 'rp', upstream: 'https://example.com/v1', provider: 'routerplus' }] })
+  assert.equal(providerKindForRoute(data, 'rp'), 'routerplus')
+  assert.equal(providerKindForRoute(data, 'other'), 'openrouter')
+  assert.equal(toolsQuery('a b', 'routerplus'), '?session=a%20b&provider=routerplus')
+  assert.deepEqual(toolsConfigBody('routerplus', { default: ['tako:search', 'openrouter:web'], parameters: { 'tako:search': { count: 2 } } }), { provider: 'routerplus', serverTools: { default: ['tako:search'], parameters: { 'tako:search': { count: 2 } } } })
+  assert.deepEqual(parseMaxPriceInputs('1.25', ''), { ok: true, maxPrice: { prompt: 1.25 } })
+  assert.deepEqual(parseMaxPriceInputs('', ''), { ok: true, maxPrice: null })
+  assert.equal(parseMaxPriceInputs('-1', '0').ok, false)
+})
+
+test('RouterPlus chip and route strip render the provider branch', () => {
+  const data = normalizeTargets({ sources: [{ key: 'rp', baseURL: 'https://relay.local/v1', targetId: 'one', provider: 'routerplus' }], custom: [{ id: 'one', route: 'rp', upstream: 'https://router.plus/v1', provider: 'routerplus' }] })
+  const feed = { snapshot: () => ({ data, origin: 'https://relay.local' }), subscribe: () => () => {} }
+  const chip = TierChip({ t: en, feed, sessionId: 'session', useProjection: () => ({ next: { provider: 'rp', model: 'vendor/model' } }) })
+  assert.equal(chip.type, 'div')
+  assert.equal(chip.children[0].children[0].children[0], 'Auto')
+  assert.equal(TierChip({ t: en, feed, sessionId: '', useProjection: () => ({ next: { provider: 'rp', model: 'vendor/model' } }) }), null)
+  const strip = ProviderRouteStrip({ t: en, feed, provider: { provider: 'rp', settingsNs: 'llm-pi-ai' } })
+  const select = findElement(strip, 'select')
+  assert.equal(select.props.value, 'routerplus')
+  assert.ok(elementText(strip).includes('Routed via Router Plus. Select routing in the composer.'))
+})
+
+test('changing an attached route provider posts its existing target identity', async () => {
+  const data = normalizeTargets({ sources: [{ key: 'rp', baseURL: 'https://relay.local/v1', targetId: 'custom', provider: 'openrouter' }], custom: [{ id: 'custom', route: 'rp', upstream: 'https://gateway.example/v1', provider: 'openrouter' }] })
+  const changed = normalizeTargets({ sources: [{ key: 'rp', baseURL: 'https://relay.local/v1', targetId: 'custom', provider: 'routerplus' }], custom: [{ id: 'custom', route: 'rp', upstream: 'https://gateway.example/v1', provider: 'routerplus' }] })
+  let publish
+  const published = new Promise((resolve) => { publish = resolve })
+  const feed = { snapshot: () => ({ data, origin: 'https://relay.local' }), subscribe: () => () => {}, probe: async () => 'https://relay.local', readTargets: async () => changed, publish: () => publish() }
+  const original = globalThis.fetch
+  let request
+  globalThis.fetch = async (url, init) => { request = { url, init }; return { ok: true, json: async () => ({ ok: true }) } }
+  try {
+    const strip = ProviderRouteStrip({ t: en, feed, provider: { provider: 'rp', settingsNs: 'llm-pi-ai' } })
+    findElement(strip, 'select').props.onChange({ target: { value: 'routerplus' } })
+    assert.match(request.url, /\/routes\/attach$/)
+    assert.deepEqual(JSON.parse(request.init.body), { route: 'rp', upstream: 'https://gateway.example/v1', provider: 'routerplus', id: 'custom' })
+    assert.ok(request.init.headers['x-oorp-client'])
+    await published
+  } finally {
+    globalThis.fetch = original
+  }
 })
