@@ -105,6 +105,17 @@ window.__ModuleLoader__.load({
       'floor',
     ]);
 
+    /** The two provider kinds one relay target can front. */
+    const PROVIDER_OPENROUTER = 'openrouter';
+    const PROVIDER_ROUTERPLUS = 'routerplus';
+    const PROVIDER_IDS = Object.freeze([PROVIDER_OPENROUTER, PROVIDER_ROUTERPLUS]);
+
+    /** RouterPlus routing presets, in the order the composer and settings offer them. */
+    const ROUTERPLUS_PRESET_IDS = Object.freeze(['auto', 'cheapest', 'nofallback', 'strict']);
+
+    /** Largest per-million price cap RouterPlus accepts, inclusive. */
+    const ROUTERPLUS_MAX_PRICE_LIMIT = 1_000_000;
+
     /** The tier vocabulary, so a client paired with a relay that still speaks it maps. */
     const LEGACY_TIER_PRESET = Object.freeze({
       auto: 'none',
@@ -122,6 +133,47 @@ window.__ModuleLoader__.load({
       if (text === '') return null;
       if (PRESET_IDS.includes(text)) return text;
       return LEGACY_TIER_PRESET[text] ?? null;
+    }
+
+    /** One provider id, lowercased; the fallback when it is not one this client knows. */
+    function normalizeProviderKind(value, fallback = PROVIDER_OPENROUTER) {
+      const text = stringValue(value).trim().toLowerCase();
+      return PROVIDER_IDS.includes(text) ? text : fallback;
+    }
+
+    /** The provider an upstream URL names; custom hosts read as OpenRouter. */
+    function detectProviderFromUpstream(value) {
+      let url;
+      try {
+        url = new URL(stringValue(value).trim());
+      } catch (error) {
+        return PROVIDER_OPENROUTER;
+      }
+      const host = url.hostname.toLowerCase();
+      if (host === 'routerplus.com' || host.endsWith('.routerplus.com')) return PROVIDER_ROUTERPLUS;
+      return PROVIDER_OPENROUTER;
+    }
+
+    /** A RouterPlus preset id as the vocabulary spells it, or the fallback. */
+    function normalizeRouterPlusPreset(value, fallback = 'auto') {
+      const text = stringValue(value).trim().toLowerCase();
+      return ROUTERPLUS_PRESET_IDS.includes(text) ? text : fallback;
+    }
+
+    /** A RouterPlus max-price cap `{ prompt?, completion? }` in USD per million, or null. */
+    function normalizeMaxPrice(value) {
+      if (!isPlainObject(value)) return null;
+      const cap = {};
+      let found = false;
+      for (const key of ['prompt', 'completion']) {
+        if (!hasOwn(value, key)) continue;
+        const raw = value[key];
+        if (raw === undefined) continue;
+        if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > ROUTERPLUS_MAX_PRICE_LIMIT) return null;
+        cap[key] = raw === 0 ? 0 : raw;
+        found = true;
+      }
+      return found ? cap : null;
     }
 
     /**
@@ -277,8 +329,18 @@ window.__ModuleLoader__.load({
       return PROVIDER_SORTS.includes(sort) ? sort : 'default';
     }
 
-    /** The server-tool id shape the Host accepts (`openrouter:<slug>`). */
+    /** The server-tool id shapes the Host accepts. */
     const SERVER_TOOL_ID = /^openrouter:[a-z0-9][a-z0-9_-]{0,63}$/;
+    const ROUTERPLUS_SERVER_TOOL_ID = /^(?:tako:search|parallel:(?:search|extract|image_search|place_search|decisions|research))$/;
+
+    /** Whether `value` is a server-tool id for `provider`; an absent provider accepts either. */
+    function isServerToolId(value, provider) {
+      if (typeof value !== 'string') return false;
+      const kind = normalizeProviderKind(provider, '');
+      if (kind === PROVIDER_ROUTERPLUS) return ROUTERPLUS_SERVER_TOOL_ID.test(value);
+      if (kind === PROVIDER_OPENROUTER) return SERVER_TOOL_ID.test(value);
+      return SERVER_TOOL_ID.test(value) || ROUTERPLUS_SERVER_TOOL_ID.test(value);
+    }
 
     /** The API formats the catalog uses, in the order the settings page prints them. */
     const TOOL_API_FORMATS = Object.freeze(['chat-completions', 'responses', 'anthropic-messages']);
@@ -302,10 +364,10 @@ window.__ModuleLoader__.load({
     }
 
     /** One catalog tool, normalised; null when it is not a usable server tool. */
-    function normalizeToolDescriptor(raw) {
+    function normalizeToolDescriptor(raw, provider) {
       if (!isPlainObject(raw)) return null;
       const id = stringValue(raw.id).trim();
-      if (!SERVER_TOOL_ID.test(id)) return null;
+      if (!isServerToolId(id, provider)) return null;
       const formats = Array.isArray(raw.supportedApiFormats)
         ? raw.supportedApiFormats.filter((format) => typeof format === 'string' && TOOL_API_FORMATS.includes(format))
         : [];
@@ -321,12 +383,16 @@ window.__ModuleLoader__.load({
     }
 
     /** One `/server-tools` answer, normalised; null when the Host predates the route. */
-    function normalizeToolsState(payload) {
+    function normalizeToolsState(payload, providerFallback) {
       if (!isPlainObject(payload) || payload.ok !== true) return null;
+      const fallback = providerFallback === undefined
+        ? PROVIDER_OPENROUTER
+        : normalizeProviderKind(providerFallback, PROVIDER_OPENROUTER);
+      const provider = normalizeProviderKind(payload.provider, fallback);
       const catalog = [];
       const seen = new Set();
       for (const raw of Array.isArray(payload.catalog) ? payload.catalog : []) {
-        const tool = normalizeToolDescriptor(raw);
+        const tool = normalizeToolDescriptor(raw, provider);
         if (tool === null || seen.has(tool.id)) continue;
         seen.add(tool.id);
         catalog.push(tool);
@@ -335,20 +401,21 @@ window.__ModuleLoader__.load({
         const out = [];
         for (const raw of Array.isArray(value) ? value : []) {
           const id = stringValue(raw).trim();
-          if (SERVER_TOOL_ID.test(id) && !out.includes(id)) out.push(id);
+          if (isServerToolId(id, provider) && !out.includes(id)) out.push(id);
         }
         return out;
       };
       const parameters = {};
       if (isPlainObject(payload.parameters)) {
         for (const [id, value] of Object.entries(payload.parameters)) {
-          if (SERVER_TOOL_ID.test(id) && isPlainObject(value)) parameters[id] = value;
+          if (isServerToolId(id, provider) && isPlainObject(value)) parameters[id] = value;
         }
       }
       const chosen = Array.isArray(payload.chosen) ? ids(payload.chosen) : null;
       const defaults = ids(payload.default);
       const effective = Array.isArray(payload.effective) ? ids(payload.effective) : defaults;
       return {
+        provider: provider,
         catalog: catalog,
         default: defaults,
         parameters: parameters,
@@ -429,8 +496,44 @@ window.__ModuleLoader__.load({
     }
 
     /** The POST body for a Session's tool choice; `null` hands it back to the default. */
-    function toolsPostBody(sessionId, tools) {
-      return { session: sessionId, tools: Array.isArray(tools) ? tools : null };
+    function toolsPostBody(sessionId, tools, provider) {
+      const body = { session: sessionId, tools: Array.isArray(tools) ? tools : null };
+      const kind = normalizeProviderKind(provider, '');
+      if (kind !== '') body.provider = kind;
+      return body;
+    }
+
+    /** The query string for one `/server-tools` read; provider is omitted when absent. */
+    function toolsQuery(sessionId, provider) {
+      const parts = [];
+      const session = stringValue(sessionId).trim();
+      if (session !== '') parts.push('session=' + encodeURIComponent(session));
+      const kind = normalizeProviderKind(provider, '');
+      if (kind !== '') parts.push('provider=' + kind);
+      return parts.length === 0 ? '' : '?' + parts.join('&');
+    }
+
+    /** The `/server-tools/config` body: one provider's profile default and parameters. */
+    function toolsConfigBody(provider, serverTools) {
+      const kind = normalizeProviderKind(provider, PROVIDER_OPENROUTER);
+      const source = isPlainObject(serverTools) ? serverTools : {};
+      const defaults = [];
+      for (const value of Array.isArray(source.default) ? source.default : []) {
+        const id = stringValue(value).trim();
+        if (isServerToolId(id, kind) && !defaults.includes(id)) defaults.push(id);
+      }
+      const parameters = {};
+      if (isPlainObject(source.parameters)) {
+        for (const [id, value] of Object.entries(source.parameters)) {
+          if (isServerToolId(id, kind) && isPlainObject(value) && Object.keys(value).length > 0) {
+            parameters[id] = value;
+          }
+        }
+      }
+      return {
+        provider: kind,
+        serverTools: { default: defaults, parameters: parameters },
+      };
     }
 
     /** The parameter fields a tool's JSON schema describes, for the settings form. */
@@ -478,17 +581,17 @@ window.__ModuleLoader__.load({
     }
 
     /** The profile server-tools draft, normalised. */
-    function normalizeServerToolsDraft(raw) {
+    function normalizeServerToolsDraft(raw, provider) {
       const source = isPlainObject(raw) ? raw : {};
       const defaults = [];
       for (const value of Array.isArray(source.default) ? source.default : []) {
         const id = stringValue(value).trim();
-        if (SERVER_TOOL_ID.test(id) && !defaults.includes(id)) defaults.push(id);
+        if (isServerToolId(id, provider) && !defaults.includes(id)) defaults.push(id);
       }
       const parameters = {};
       if (isPlainObject(source.parameters)) {
         for (const [id, value] of Object.entries(source.parameters)) {
-          if (SERVER_TOOL_ID.test(id) && isPlainObject(value) && Object.keys(value).length > 0) {
+          if (isServerToolId(id, provider) && isPlainObject(value) && Object.keys(value).length > 0) {
             parameters[id] = value;
           }
         }
@@ -554,7 +657,36 @@ window.__ModuleLoader__.load({
       'nav': 'OpenRouter Plus',
       'card.title': 'OpenRouter Plus',
       'card.regionAria': 'OpenRouter Plus relay',
-      'page.intro': 'A loopback relay for OpenRouter. The composer chip picks a routing preset for one Session; a pinned base URL below sets it for a whole route.',
+      'page.intro': 'A loopback relay for OpenRouter and RouterPlus. The composer chip selects routing for each Session.',
+      'provider.kind': 'Provider',
+      'provider.kind.openrouter': 'OpenRouter',
+      'provider.kind.routerplus': 'RouterPlus',
+      'provider.customCaption': 'Endpoint targets',
+      'provider.routeMetaRouterplus': '{source} · {count} models',
+      'provider.autoRowRouterplus': 'Auto',
+      'provider.auto.hint.routerplus': 'Let RouterPlus select a provider.',
+      'routerplus.provider.hint': 'Pin a provider or let RouterPlus choose.',
+      'routerplus.prompt.none': 'No prompt logging',
+      'routerplus.prompt.retained': 'Prompt logging',
+      'routerplus.prompt.other': 'Prompt logging: {value}',
+      'routerplus.zdr': 'Zero data retention',
+      'routerplus.preset.auto': 'Auto',
+      'routerplus.preset.auto.desc': 'Let RouterPlus choose.',
+      'routerplus.preset.cheapest': 'Cheapest',
+      'routerplus.preset.cheapest.desc': 'Prefer the lowest price.',
+      'routerplus.preset.nofallback': 'No fallback',
+      'routerplus.preset.nofallback.desc': 'Do not use a fallback provider.',
+      'routerplus.preset.strict': 'Strict',
+      'routerplus.preset.strict.desc': 'Require providers to support the request parameters.',
+      'chip.facet.routing': 'Routing',
+      'routerplus.price.prompt': 'Prompt USD / million',
+      'routerplus.price.completion': 'Completion USD / million',
+      'routerplus.price.apply': 'Apply price cap',
+      'routerplus.price.clear': 'Clear price cap',
+      'routerplus.price.invalid': 'Enter valid non-negative price caps.',
+      'routerplus.tools.hint': 'RouterPlus runs these tools server-side when the model calls them.',
+      'strip.routerplusPendingHint': 'RouterPlus routing is selected for this provider.',
+      'strip.routerplusHint': 'Routed via Router Plus. Select routing in the composer.',
 
       /* One label per question the page answers. Kept to one line: five tabs share a
          564px column in the Settings modal. */
@@ -628,9 +760,9 @@ window.__ModuleLoader__.load({
          Endpoints, next to the pinned base URLs they belong with. */
       'routing.caption': 'New sessions',
       'routing.hint':
-        'Profile defaults for every new Session; the composer chip still overrides them for one Session.',
+        'OpenRouter defaults for new Sessions; the composer can override them per Session.',
       'providers.explain':
-        'Tick \u201cRoute through OpenRouter Plus\u201d on a provider in Settings \u2192 Models, then pick a preset in the composer. The provider keeps its models and key; only its base URL moves onto this relay.',
+        'Route an OpenRouter or RouterPlus provider through the relay, then select routing in the composer.',
       'providers.loading': 'Loading provider routes…',
       'providers.retry': 'Reload',
       'providers.unavailable': 'Route editing is unavailable: {reason}',
@@ -776,7 +908,7 @@ window.__ModuleLoader__.load({
       'tools.param.jsonPlaceholder': 'JSON value',
       'tools.param.listPlaceholder': 'Comma-separated',
       'tools.section.caption': 'Server tools',
-      'tools.section.hint': 'Tools OpenRouter runs server-side. Ticked tools are enabled for a new Session; the composer chip overrides them for one Session. The model must call them \u2014 ask it to use the server tool, not DSH search.',
+      'tools.section.hint': 'Server tools for the selected provider. Ticked tools apply to new Sessions; the composer can override them per Session.',
       'tools.defaultCaption': 'Enabled by default',
       'tools.paramsCaption': 'Parameters',
       'tools.save': 'Save server tools',
@@ -955,7 +1087,36 @@ window.__ModuleLoader__.load({
       'nav': 'OpenRouter Plus',
       'card.title': 'OpenRouter Plus',
       'card.regionAria': 'OpenRouter Plus 中继',
-      'page.intro': '面向 OpenRouter 的本机中继。输入框的预设芯片为单个会话选择路由预设；下方的固定基址则作用于整条路由。',
+      'page.intro': '面向 OpenRouter 和 RouterPlus 的本机中继。输入框按钮可为每个会话选择路由。',
+      'provider.kind': '提供商',
+      'provider.kind.openrouter': 'OpenRouter 提供商',
+      'provider.kind.routerplus': 'RouterPlus 提供商',
+      'provider.customCaption': '端点目标',
+      'provider.routeMetaRouterplus': '{source} · {count} 个模型',
+      'provider.autoRowRouterplus': '自动选择',
+      'provider.auto.hint.routerplus': '由 RouterPlus 选择提供商。',
+      'routerplus.provider.hint': '固定提供商或让 RouterPlus 自动选择。',
+      'routerplus.prompt.none': '不记录提示词',
+      'routerplus.prompt.retained': '记录提示词',
+      'routerplus.prompt.other': '提示词记录：{value}',
+      'routerplus.zdr': '零数据保留',
+      'routerplus.preset.auto': '自动',
+      'routerplus.preset.auto.desc': '由 RouterPlus 自动选择。',
+      'routerplus.preset.cheapest': '最低价',
+      'routerplus.preset.cheapest.desc': '优先选择最低价格。',
+      'routerplus.preset.nofallback': '不回退',
+      'routerplus.preset.nofallback.desc': '不使用备用提供商。',
+      'routerplus.preset.strict': '严格',
+      'routerplus.preset.strict.desc': '要求提供商支持请求参数。',
+      'chip.facet.routing': '路由',
+      'routerplus.price.prompt': '输入价格美元／百万令牌',
+      'routerplus.price.completion': '输出价格美元／百万令牌',
+      'routerplus.price.apply': '应用价格上限',
+      'routerplus.price.clear': '清除价格上限',
+      'routerplus.price.invalid': '请输入有效的非负价格上限。',
+      'routerplus.tools.hint': '模型调用时，RouterPlus 在服务端运行这些工具。',
+      'strip.routerplusPendingHint': '已为此提供商选择 RouterPlus 路由。',
+      'strip.routerplusHint': '已通过 Router Plus 转发。在输入框中选择路由。',
 
       'settings.tabsAria': 'OpenRouter Plus 设置分区',
       'settings.tab.overview': '概览',
@@ -1019,8 +1180,8 @@ window.__ModuleLoader__.load({
 
       'providers.caption': '提供商路由',
       'routing.caption': '新会话',
-      'routing.hint': '这是所有新会话的默认值；输入框的预设芯片仍可按会话覆盖。',
-      'providers.explain': '在设置 → 模型里勾选“经 OpenRouter Plus 转发”，再到编辑器中选择预设。提供商会保留自己的模型与密钥，只有基址切换到本中继。',
+      'routing.hint': '这是新会话的 OpenRouter 默认值；输入框按钮可按会话覆盖。',
+      'providers.explain': '将 OpenRouter 或 RouterPlus 提供商接入中继，然后在输入框中选择路由。',
       'providers.loading': '正在加载提供商路由…',
       'providers.retry': '重新加载',
       'providers.unavailable': '无法编辑路由：{reason}',
@@ -1159,7 +1320,7 @@ window.__ModuleLoader__.load({
       'tools.param.jsonPlaceholder': 'JSON 值',
       'tools.param.listPlaceholder': '用逗号分隔',
       'tools.section.caption': '服务器工具',
-      'tools.section.hint': '由 OpenRouter 在服务端运行的工具。勾选的工具会对新会话启用；输入框旁的菜单可为单个会话覆盖。模型必须主动调用它们——请要求模型使用服务器工具，而不是 DSH 搜索。',
+      'tools.section.hint': '所选提供商的服务器工具。勾选的工具用于新会话；输入框按钮可按会话覆盖。',
       'tools.defaultCaption': '默认启用',
       'tools.paramsCaption': '参数',
       'tools.save': '保存服务器工具',
@@ -1611,6 +1772,20 @@ window.__ModuleLoader__.load({
       return null;
     }
 
+    /** The provider kind behind one route: target first, source next, hostname last. */
+    function providerKindForRoute(data, route) {
+      const target = relayTargetOf(data, route);
+      const source = providerSourceOf(data, route);
+      const fromTarget = target !== null && isPlainObject(target) ? normalizeProviderKind(target.provider, '') : '';
+      if (fromTarget !== '') return fromTarget;
+      const fromSource = source !== null ? normalizeProviderKind(source.provider, '') : '';
+      if (fromSource !== '') return fromSource;
+      const upstream = target !== null && stringValue(target.upstream).trim() !== ''
+        ? target.upstream
+        : source !== null ? source.baseURL : '';
+      return detectProviderFromUpstream(upstream);
+    }
+
     /**
      * A relay-backed route that has no target of ours (a route created by this page),
      * as `{ tier }`, or null. Those rows have nothing to detach: removing the route on
@@ -1823,6 +1998,10 @@ window.__ModuleLoader__.load({
         status,
         available: raw.available !== false,
         region: stringValue(raw.region).trim() || null,
+        /* RouterPlus adds prompt retention and zero-data-retention facts; OpenRouter rows
+           leave them null, so the shared reader carries both providers without guessing. */
+        promptLogging: stringValue(raw.promptLogging).trim() || null,
+        zdr: typeof raw.zdr === 'boolean' ? raw.zdr : null,
         supportedParameters: Array.isArray(raw.supportedParameters)
           ? raw.supportedParameters.filter(
               (name) => typeof name === 'string' && name.trim() !== '',
@@ -2058,6 +2237,24 @@ window.__ModuleLoader__.load({
       return parts.join(' \u00b7 ');
     }
 
+    /** A RouterPlus endpoint row's hint: price and prompt retention only. */
+    function routerPlusProviderHint(t, row) {
+      if (!isPlainObject(row)) return '';
+      const parts = [];
+      const input = numberText(row.inputPrice);
+      const output = numberText(row.outputPrice);
+      if (input !== '' && output !== '') {
+        parts.push(t('provider.price', { input: input, output: output }));
+      }
+      const logging = stringValue(row.promptLogging).trim();
+      const lower = logging.toLowerCase();
+      if (lower === 'none') parts.push(t('routerplus.prompt.none'));
+      else if (lower === 'retained') parts.push(t('routerplus.prompt.retained'));
+      else if (logging !== '') parts.push(t('routerplus.prompt.other', { value: logging }));
+      if (row.zdr === true) parts.push(t('routerplus.zdr'));
+      return parts.join(' \u00b7 ');
+    }
+
     /**
      * What one sort reads off a row, and which way it reads it.
      *
@@ -2139,21 +2336,23 @@ window.__ModuleLoader__.load({
      * the whole point of the facet.
      */
     function providerFacetRows(t, view) {
-      const list = isPlainObject(view) && isPlainObject(view.providerList) ? view.providerList : null;
+      const known = isPlainObject(view) ? view : {};
+      const providerKind = normalizeProviderKind(known.providerKind, PROVIDER_OPENROUTER);
+      const list = isPlainObject(known.providerList) ? known.providerList : null;
       const providers = list !== null && Array.isArray(list.providers) ? list.providers : [];
       const groups = list !== null && Array.isArray(list.groups) ? list.groups : [];
-      const pinnedTag = stringValue(isPlainObject(view) ? view.pinnedTag : '').trim();
+      const pinnedTag = stringValue(known.pinnedTag).trim();
       /* The whole vocabulary at once: which facts a row states, the percentiles of each, and
          the order the rows read in. All three are one preference object, so they are read once
          here and passed down rather than re-normalised per row. */
-      const facts = normalizeProviderFacts(isPlainObject(view) ? view.providerFacts : null);
-      const query = stringValue(isPlainObject(view) ? view.query : '').trim();
+      const facts = normalizeProviderFacts(known.providerFacts);
+      const query = stringValue(known.query).trim();
       const rows = [
         {
           value: '',
           key: 'provider:auto',
-          label: t('provider.autoRow'),
-          hint: t('provider.auto.hint'),
+          label: providerKind === PROVIDER_ROUTERPLUS ? t('provider.autoRowRouterplus') : t('provider.autoRow'),
+          hint: providerKind === PROVIDER_ROUTERPLUS ? t('provider.auto.hint.routerplus') : t('provider.auto.hint'),
           selected: pinnedTag === '',
           header: false,
           kind: 'provider',
@@ -2165,7 +2364,7 @@ window.__ModuleLoader__.load({
           value: row.tag,
           key: 'provider:' + row.tag,
           label: row.name,
-          hint: providerRowHint(t, row, facts),
+          hint: providerKind === PROVIDER_ROUTERPLUS ? routerPlusProviderHint(t, row) : providerRowHint(t, row, facts),
           selected: row.tag === pinnedTag,
           header: false,
           kind: 'provider',
@@ -2226,7 +2425,7 @@ window.__ModuleLoader__.load({
      * The one line under the endpoint list: why a pin matters while none is set, that the
      * list is missing while the Host has not listed it, and that a set pin has outlived it.
      */
-    function providerPaneHint(t, list, pinnedTag, query) {
+    function providerPaneHint(t, list, pinnedTag, query, providerKind) {
       const providers = isPlainObject(list) && Array.isArray(list.providers) ? list.providers : [];
       if (providers.length === 0) return t('provider.empty');
       /* A search that matches nothing says so where the list's own note goes: the pane stays
@@ -2239,7 +2438,213 @@ window.__ModuleLoader__.load({
       if (stringValue(pinnedTag).trim() !== '' && providerRowOf(list, pinnedTag) === null) {
         return t('provider.stale');
       }
-      return t('provider.hint');
+      return normalizeProviderKind(providerKind, PROVIDER_OPENROUTER) === PROVIDER_ROUTERPLUS
+        ? t('routerplus.provider.hint')
+        : t('provider.hint');
+    }
+
+    /** A RouterPlus provider pin `{ tag, name }`, or null when nothing is pinned. */
+    function normalizeRouterPlusPin(raw) {
+      if (!isPlainObject(raw)) return null;
+      const tag = stringValue(raw.tag).trim();
+      if (tag === '') return null;
+      return { tag: tag, name: stringValue(raw.name).trim() || tag };
+    }
+
+    /** The RouterPlus preset table `/targets` carries, with built-in defaults when absent. */
+    function normalizeRouterPlusDefaults(value) {
+      const raw = isPlainObject(value) ? value : {};
+      const advertised = Array.isArray(raw.presets) ? raw.presets : [];
+      const presets = [];
+      for (const id of advertised) {
+        if (typeof id === 'string' && ROUTERPLUS_PRESET_IDS.includes(id) && !presets.includes(id)) presets.push(id);
+      }
+      const known = presets.length > 0 ? presets : ROUTERPLUS_PRESET_IDS.slice();
+      const fallback = normalizeRouterPlusPreset(raw.default, 'auto');
+      return {
+        presets: known,
+        default: known.includes(fallback) ? fallback : known[0],
+        maxPrice: normalizeMaxPrice(raw.maxPrice),
+      };
+    }
+
+    /** The two provider preference tables `/targets` carries, with defaults when absent. */
+    function normalizeProviderDefaults(value) {
+      const raw = isPlainObject(value) ? value : {};
+      return {
+        openrouter: normalizePresetTable(raw.openrouter),
+        routerplus: normalizeRouterPlusDefaults(raw.routerplus),
+      };
+    }
+
+    /**
+     * `/routerplus/routing` bodies, normalised. Null means the Host answered something that
+     * is not this API; the chip then keeps its Auto fallback instead of breaking.
+     */
+    function normalizeRouterPlusRoutingState(payload) {
+      if (!isPlainObject(payload) || payload.ok === false) return null;
+      if (
+        payload.provider !== PROVIDER_ROUTERPLUS &&
+        !hasOwn(payload, 'preset') &&
+        !hasOwn(payload, 'chosen')
+      ) {
+        return null;
+      }
+      const advertised = Array.isArray(payload.presets) ? payload.presets : [];
+      const presets = [];
+      for (const id of advertised) {
+        if (typeof id === 'string' && ROUTERPLUS_PRESET_IDS.includes(id) && !presets.includes(id)) presets.push(id);
+      }
+      const known = presets.length > 0 ? presets : ROUTERPLUS_PRESET_IDS.slice();
+      const defaultsRaw = isPlainObject(payload.default) ? payload.default : {};
+      const defaultPreset = normalizeRouterPlusPreset(defaultsRaw.preset, 'auto');
+      const chosenRaw = isPlainObject(payload.chosen) ? payload.chosen : null;
+      const chosenText = chosenRaw !== null && hasOwn(chosenRaw, 'preset')
+        ? stringValue(chosenRaw.preset).trim().toLowerCase()
+        : '';
+      const chosenPreset = ROUTERPLUS_PRESET_IDS.includes(chosenText) ? chosenText : '';
+      const list = normalizeProviderList(payload);
+      return {
+        provider: PROVIDER_ROUTERPLUS,
+        model: stringValue(payload.model).trim(),
+        preset: normalizeRouterPlusPreset(payload.preset, 'auto'),
+        chosenPreset: chosenPreset,
+        chosen: chosenRaw === null
+          ? null
+          : {
+              preset: chosenPreset === '' ? null : chosenPreset,
+              pin: normalizeRouterPlusPin(chosenRaw.pin),
+              maxPrice: hasOwn(chosenRaw, 'maxPrice') ? normalizeMaxPrice(chosenRaw.maxPrice) : null,
+            },
+        default: {
+          preset: known.includes(defaultPreset) ? defaultPreset : known[0],
+          maxPrice: normalizeMaxPrice(defaultsRaw.maxPrice),
+        },
+        presets: known,
+        pin: normalizeRouterPlusPin(payload.pin),
+        maxPrice: normalizeMaxPrice(payload.maxPrice),
+        providers: list.providers,
+        groups: list.groups,
+        providersError: stringValue(payload.providersError).trim(),
+      };
+    }
+
+    /** The `/routerplus/routing` POST body: the session, model and any named field. */
+    function routerPlusRoutingBody(sessionId, model, patch) {
+      const body = { session: sessionId };
+      const id = stringValue(model).trim();
+      if (id !== '') body.model = id;
+      const change = isPlainObject(patch) ? patch : {};
+      if (hasOwn(change, 'preset')) {
+        body.preset = change.preset === null || change.preset === ''
+          ? null
+          : normalizeRouterPlusPreset(change.preset, 'auto');
+      }
+      if (hasOwn(change, 'pin')) {
+        const rawPin = change.pin;
+        if (rawPin === null || rawPin === '') body.pin = null;
+        else if (isPlainObject(rawPin)) body.pin = stringValue(rawPin.tag).trim() || null;
+        else body.pin = stringValue(rawPin).trim() || null;
+      }
+      if (hasOwn(change, 'maxPrice')) {
+        body.maxPrice = change.maxPrice === null ? null : normalizeMaxPrice(change.maxPrice);
+      }
+      return body;
+    }
+
+    /** Parse the two price-cap inputs; `{ ok, maxPrice }` with null meaning no cap. */
+    function parseMaxPriceInputs(promptText, completionText) {
+      const cap = {};
+      for (const [key, raw] of [['prompt', promptText], ['completion', completionText]]) {
+        const text = stringValue(raw).trim();
+        if (text === '') continue;
+        const number = Number(text);
+        if (!Number.isFinite(number) || number < 0 || number > ROUTERPLUS_MAX_PRICE_LIMIT) {
+          return { ok: false, maxPrice: null };
+        }
+        cap[key] = number === 0 ? 0 : number;
+      }
+      return { ok: true, maxPrice: Object.keys(cap).length === 0 ? null : cap };
+    }
+
+    /** The RouterPlus Routing pane: profile default, then the advertised presets. */
+    function routerPlusRoutingRows(t, view) {
+      const known = isPlainObject(view) ? view : {};
+      const defaultPreset = normalizeRouterPlusPreset(known.defaultPreset, 'auto');
+      const chosen = normalizeRouterPlusPreset(known.chosenPreset, '');
+      const advertised = Array.isArray(known.presets) ? known.presets : [];
+      const presets = [];
+      for (const id of advertised) {
+        if (typeof id === 'string' && ROUTERPLUS_PRESET_IDS.includes(id) && !presets.includes(id)) presets.push(id);
+      }
+      const list = presets.length > 0 ? presets : ROUTERPLUS_PRESET_IDS.slice();
+      return [
+        {
+          value: '',
+          key: 'inherit',
+          label: t('preset.inherit', { preset: t('routerplus.preset.' + defaultPreset) }),
+          hint: '',
+          selected: chosen === '',
+        },
+      ].concat(
+        list.map((id) => ({
+          value: id,
+          key: id,
+          label: t('routerplus.preset.' + id),
+          hint: t('routerplus.preset.' + id + '.desc'),
+          selected: chosen === id,
+        })),
+      );
+    }
+
+    /** The RouterPlus root cells: Routing, Provider and (when available) Tools. */
+    function routerPlusRootCells(t, view) {
+      const known = isPlainObject(view) ? view : {};
+      const presetLabel = typeof known.presetLabel === 'function' ? known.presetLabel : (id) => String(id);
+      const routingLabel = t('chip.facet.routing');
+      const providerLabel = t('chip.facet.provider');
+      const toolsLabel = t('chip.facet.tools');
+      const routingValue = known.switchingPreset === true
+        ? t('tier.switching')
+        : presetLabel(normalizeRouterPlusPreset(known.activePreset, 'auto'));
+      const pin = normalizeRouterPlusPin(known.pin);
+      const providerValue = pin === null ? t('provider.auto') : pin.name;
+      const cells = [
+        {
+          facet: 'routing',
+          label: routingLabel,
+          value: routingValue,
+          disabled: false,
+          ariaLabel: t('chip.cellAria', { label: routingLabel, value: routingValue }),
+        },
+        {
+          facet: 'provider',
+          label: providerLabel,
+          value: providerValue,
+          disabled: false,
+          ariaLabel: t('chip.cellAria', { label: providerLabel, value: providerValue }),
+        },
+      ];
+      if (isPlainObject(known.tools)) {
+        const toolsValue = toolsCellValue(t, known.tools);
+        cells.push({
+          facet: 'tools',
+          label: toolsLabel,
+          value: toolsValue,
+          disabled: false,
+          ariaLabel: t('chip.cellAria', { label: toolsLabel, value: toolsValue }),
+        });
+      }
+      return cells;
+    }
+
+    /** `<preset label>` plus the pinned RouterPlus provider name when one is set. */
+    function routerPlusBadgeParts(t, presetLabel, pin) {
+      const normalized = normalizeRouterPlusPin(pin);
+      return {
+        label: presetLabel,
+        precision: normalized === null ? '' : '\u00b7 ' + normalized.name,
+      };
     }
 
     /**
@@ -2971,6 +3376,7 @@ window.__ModuleLoader__.load({
             api: stringValue(entry.api).trim(),
             apiKeyEnv: stringValue(entry.apiKeyEnv).trim(),
             baseURL: stringValue(entry.baseURL).trim(),
+            provider: normalizeProviderKind(entry.provider, detectProviderFromUpstream(entry.baseURL)),
             modelCount: countNumber(entry.modelCount),
             attachedTier: attachedTier === '' ? null : attachedTier,
             /* The per-endpoint target this row mounts, when the relay mounted one. It is
@@ -2993,6 +3399,7 @@ window.__ModuleLoader__.load({
             source: stringValue(entry.source).trim(),
             tier: tier === '' ? null : tier,
             baseURL: stringValue(entry.baseURL).trim(),
+            provider: normalizeProviderKind(entry.provider, detectProviderFromUpstream(entry.baseURL)),
             modelCount: countNumber(entry.modelCount),
             // Models on this route the composer cannot offer an effort selector
             // for. Zero is the calm case and renders no hint at all.
@@ -3014,6 +3421,7 @@ window.__ModuleLoader__.load({
             id,
             upstream: stringValue(entry.upstream).trim(),
             tier: tier === '' ? null : tier,
+            provider: normalizeProviderKind(entry.provider, detectProviderFromUpstream(entry.upstream)),
             mount: stringValue(entry.mount).trim(),
             baseURL: stringValue(entry.baseURL).trim(),
             route: stringValue(entry.route).trim(),
@@ -3062,6 +3470,9 @@ window.__ModuleLoader__.load({
         /* The other profile preference: the floor an unchosen Session inherits. Absent on
            a Host that predates it, and the page then draws no control for it. */
         precision: normalizePrecisionTable(payload.precision),
+        /* The two provider kinds' preset defaults, so settings and the chip can read them
+           without a second request. Missing on an older Host and filled with built-ins. */
+        providers: normalizeProviderDefaults(payload.providers),
       };
     }
 
@@ -4686,6 +5097,7 @@ window.__ModuleLoader__.load({
      */
     function ServerToolsPanel(props) {
       const t = props.t;
+      const [toolsProvider, setToolsProvider] = React.useState(PROVIDER_OPENROUTER);
       const [state, setState] = React.useState({ status: 'loading', data: null, error: '' });
       const [draft, setDraft] = React.useState({ default: [], parameters: {} });
       const [rawText, setRawText] = React.useState({});
@@ -4715,7 +5127,7 @@ window.__ModuleLoader__.load({
       }, []);
 
       const seed = (data) => {
-        const next = normalizeServerToolsDraft({ default: data.default, parameters: data.parameters });
+        const next = normalizeServerToolsDraft({ default: data.default, parameters: data.parameters }, data.provider);
         setDraft(next);
         const raw = {};
         for (const tool of data.catalog) {
@@ -4739,14 +5151,14 @@ window.__ModuleLoader__.load({
         const force = forceRefreshRef.current === true;
         forceRefreshRef.current = false;
         setState((current) => ({
-          status: current.data === null ? 'loading' : 'ready',
-          data: current.data,
+          status: current.data === null || current.data.provider !== toolsProvider ? 'loading' : 'ready',
+          data: current.data !== null && current.data.provider === toolsProvider ? current.data : null,
           error: '',
         }));
         void (async () => {
           try {
             const response = await fetch(
-              controlUrl('/server-tools') + (force ? '?refresh=1' : ''),
+              controlUrl('/server-tools') + toolsQuery('', toolsProvider) + (force ? '&refresh=1' : ''),
               {
                 method: 'GET',
                 mode: 'cors',
@@ -4761,7 +5173,7 @@ window.__ModuleLoader__.load({
                 controlErrorMessage(payload, t('error.http', { status: String(response.status) })),
               );
             }
-            const data = normalizeToolsState(payload);
+            const data = normalizeToolsState(payload, toolsProvider);
             if (data === null) throw new Error(t('error.badTargets'));
             if (cancelled || !mountedRef.current) return;
             setState({ status: 'ready', data: data, error: '' });
@@ -4780,7 +5192,7 @@ window.__ModuleLoader__.load({
             /* already settled */
           }
         };
-      }, [refreshKey]);
+      }, [refreshKey, toolsProvider]);
 
       const refreshCatalog = () => {
         if (busy) return;
@@ -4847,7 +5259,7 @@ window.__ModuleLoader__.load({
           }
           if (Object.keys(next).length > 0) parameters[toolId] = next;
         }
-        const body = { default: draft.default, parameters: parameters };
+        const body = toolsConfigBody(toolsProvider, { default: draft.default, parameters: parameters });
         const controller = new AbortController();
         actionRef.current = controller;
         setBusy(true);
@@ -4882,7 +5294,7 @@ window.__ModuleLoader__.load({
           let landed = null;
           for (let attempt = 0; attempt < 6 && landed === null; attempt += 1) {
             try {
-              const response = await fetch(controlUrl('/server-tools'), {
+              const response = await fetch(controlUrl('/server-tools') + toolsQuery('', toolsProvider), {
                 method: 'GET',
                 mode: 'cors',
                 cache: 'no-store',
@@ -4890,7 +5302,7 @@ window.__ModuleLoader__.load({
                 signal: controller.signal,
               });
               const payload = await readJsonSafe(response);
-              if (response.ok) landed = normalizeToolsState(payload);
+              if (response.ok) landed = normalizeToolsState(payload, toolsProvider);
             } catch (exception) {
               if (exception && exception.name === 'AbortError') break;
             }
@@ -4904,7 +5316,7 @@ window.__ModuleLoader__.load({
           if (landed !== null) {
             setState({ status: 'ready', data: landed, error: '' });
             seed(landed);
-            const sameDefault = JSON.stringify(landed.default) === JSON.stringify(body.default);
+            const sameDefault = JSON.stringify(landed.default) === JSON.stringify(body.serverTools.default);
             const sameParams = JSON.stringify(landed.parameters) === JSON.stringify(parameters);
             if (sameDefault && sameParams) failure = '';
           }
@@ -4926,10 +5338,15 @@ window.__ModuleLoader__.load({
         h(
           'section',
           { style: sectionStyle() },
-          h('h4', { style: H4_STYLE }, t('tools.section.caption')),
-          h('p', { style: HINT_STYLE }, t('tools.section.hint')),
-          body,
-        );
+           h('h4', { style: H4_STYLE }, t('tools.section.caption')),
+           h('p', { style: HINT_STYLE }, t('tools.section.hint')),
+           h('label', null, t('provider.kind'), ' ', h('select', {
+             value: toolsProvider, disabled: busy,
+             onChange: (event) => { setState({ status: 'loading', data: null, error: '' }); setError(''); setNotice(''); setToolsProvider(event.target.value); },
+           }, h('option', { value: PROVIDER_OPENROUTER }, t('provider.kind.openrouter')),
+              h('option', { value: PROVIDER_ROUTERPLUS }, t('provider.kind.routerplus')))),
+           body,
+         );
 
       if (data === null) {
         if (state.status === 'error') {
@@ -5669,6 +6086,37 @@ window.__ModuleLoader__.load({
           }
         }
         return null;
+      };
+
+      const updateTargetProvider = (target, provider) => {
+        if (busy !== null || busyRef.current !== null || provider === target.provider) return;
+        const controller = new AbortController();
+        busyRef.current = target.id;
+        actionControllerRef.current = controller;
+        setBusy({ kind: 'target-provider', key: target.id });
+        setActionError('');
+        void (async () => {
+          let failure = '';
+          try {
+            const response = await fetch(origin + CONTROL_PREFIX + '/targets/register', {
+              method: 'POST', mode: 'cors', cache: 'no-store',
+              headers: { accept: 'application/json', 'content-type': 'application/json', 'x-oorp-client': CLIENT_HEADER },
+              body: JSON.stringify({ id: target.id, upstream: target.upstream, provider: provider }),
+              signal: controller.signal,
+            });
+            const payload = await readJsonSafe(response);
+            if (!response.ok || (isPlainObject(payload) && payload.ok === false)) throw new Error(payloadErrorMessage(payload) || t('strip.stalled'));
+          } catch (error) { failure = errorMessage(t, error); }
+          const landed = await readTargetsAfterWrite(controller);
+          if (!mountedRef.current) return;
+          if (landed !== null) setTargets({ status: 'ready', data: landed, error: '' });
+          if (landed === null || !landed.custom.some((entry) => entry.id === target.id && entry.provider === provider)) {
+            setActionError(t('providers.actionFailed', { message: failure || t('strip.stalled') }));
+          }
+          setBusy(null);
+          busyRef.current = null;
+          if (actionControllerRef.current === controller) actionControllerRef.current = null;
+        })();
       };
 
       /*
@@ -6645,11 +7093,12 @@ window.__ModuleLoader__.load({
                   h(
                     'div',
                     { style: ROW_INFO_STYLE },
-                    h('code', { style: codeStyle }, route.name),
+                     h('code', { style: codeStyle }, route.name),
+                     h('span', { style: BADGE_STYLE }, t('provider.kind.' + route.provider)),
                     h(
                       'span',
                       { style: HINT_STYLE },
-                      t('providers.routeMeta', {
+                      t(route.provider === PROVIDER_ROUTERPLUS ? 'provider.routeMetaRouterplus' : 'providers.routeMeta', {
                         source: route.source !== '' ? route.source : t('common.unknown'),
                         tier: route.tier === null ? t('common.defaultTier') : route.tier,
                         count: formatCount(route.modelCount),
@@ -6703,10 +7152,20 @@ window.__ModuleLoader__.load({
                   reasoningHint !== '' ? h('p', { style: HINT_STYLE }, reasoningHint) : null,
                 )
               : null;
-          body = h(
-            'div',
-            { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
-            h('div', { style: SUB_LABEL_STYLE }, t('providers.createdCaption')),
+           body = h(
+             'div',
+             { style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
+             h('div', { style: SUB_LABEL_STYLE }, t('provider.customCaption')),
+             targetsData.custom.map((target) => h('div', { key: target.id, style: ROW_STYLE },
+               h('div', { style: ROW_INFO_STYLE }, h('code', { style: codeStyle }, target.id),
+                 h('span', { style: mutedCodeStyle }, target.upstream),
+                 h('span', { style: BADGE_STYLE }, t('provider.kind.' + target.provider))),
+               h('label', { style: ROW_CONTROL_STYLE }, t('provider.kind'), ' ', h('select', {
+                 value: target.provider, disabled: busy !== null,
+                 onChange: (event) => updateTargetProvider(target, event.target.value),
+               }, h('option', { value: PROVIDER_OPENROUTER }, t('provider.kind.openrouter')),
+                  h('option', { value: PROVIDER_ROUTERPLUS }, t('provider.kind.routerplus')))))),
+             h('div', { style: SUB_LABEL_STYLE }, t('providers.createdCaption')),
             rows,
             repair,
           );
@@ -7224,6 +7683,7 @@ window.__ModuleLoader__.load({
       const [feedState, setFeedState] = React.useState(() => feed.snapshot());
       const [pending, setPending] = React.useState(null);
       const [error, setError] = React.useState('');
+      const [providerChoice, setProviderChoice] = React.useState('');
       /* Live-model reconciliation: null when idle, otherwise the phase plus the
          preview the Host computed. The preview is what the user confirms, and it
          comes from the same planner the write runs. */
@@ -7271,6 +7731,7 @@ window.__ModuleLoader__.load({
         setError('');
         setSync(null);
         setNote('');
+        setProviderChoice('');
       }, [route]);
 
       const data = feedState.data;
@@ -7286,6 +7747,8 @@ window.__ModuleLoader__.load({
       const storedUpstream = source === null ? '' : absoluteHttpURL(source.baseURL);
       const upstream =
         storedUpstream !== '' ? storedUpstream : absoluteHttpURL(stringValue(provider.defaultBaseURL));
+      const currentProvider = own === null ? detectProviderFromUpstream(upstream) : providerKindForRoute(data, route);
+      const selectedProvider = providerChoice || currentProvider;
       const name = stringValue(provider.displayName).trim() || route;
       const groupAria = t('strip.groupAria', { name: name });
 
@@ -7351,11 +7814,12 @@ window.__ModuleLoader__.load({
 
       /* Render the state the relay reports, never the intent: a rejected or cut call can
          still have changed the config, so the re-read decides between success and error. */
-      const attach = async () => {
+      const attach = async (kind = selectedProvider) => {
         if (pending !== null || upstream === '') return;
         /* No tier on the way in: the target is the bare mount and the tier is chosen per
            Session, so attaching never pins one. */
-        const body = { route: route, upstream: upstream };
+        const body = { route: route, upstream: own !== null && own.upstream !== '' ? own.upstream : upstream, provider: kind };
+        if (own !== null) body.id = own.id;
         setPending('attach');
         setError('');
         let failure = '';
@@ -7365,7 +7829,7 @@ window.__ModuleLoader__.load({
           failure = mutationMessage(exception);
         }
         let found = await reconcile();
-        let backed = found !== null && relayTargetOf(found.data, route) !== null;
+        let backed = found !== null && relayTargetOf(found.data, route) !== null && providerKindForRoute(found.data, route) === kind;
         if (found !== null) feed.publish(found.origin, found.data);
         if (!backed) {
           /* The target write already landed, so this second attempt reuses it without
@@ -7379,12 +7843,14 @@ window.__ModuleLoader__.load({
           }
           found = await reconcile();
           if (found !== null) feed.publish(found.origin, found.data);
-          backed = found !== null && relayTargetOf(found.data, route) !== null;
+          backed = found !== null && relayTargetOf(found.data, route) !== null && providerKindForRoute(found.data, route) === kind;
         }
         if (!aliveRef.current) return;
         if (backed) {
+          setProviderChoice('');
           setError('');
         } else {
+          setProviderChoice('');
           setError(t('providers.actionFailed', { message: failure !== '' ? failure : t('strip.stalled') }));
         }
         setPending(null);
@@ -7643,15 +8109,20 @@ window.__ModuleLoader__.load({
               /* Switching the row changes which endpoint the list would describe, so a
                  panel from the previous posture is never carried across. */
               if (sync !== null) setSync(null);
-              void (ticked ? detach() : attach());
+              void (ticked ? detach() : attach(selectedProvider));
             },
           }),
           h('span', null, t('strip.route')),
         ),
+        h('label', null, t('provider.kind'), ' ', h('select', {
+          value: selectedProvider, disabled: pending !== null,
+          onChange: (event) => { const value = event.target.value; setProviderChoice(value); if (ticked && value !== currentProvider) void attach(value); },
+        }, h('option', { value: PROVIDER_OPENROUTER }, t('provider.kind.openrouter')),
+           h('option', { value: PROVIDER_ROUTERPLUS }, t('provider.kind.routerplus')))),
         pending === null
           ? null
           : h('span', { role: 'status', 'aria-live': 'polite', style: STRIP_HINT_STYLE }, busyLabel),
-        h('p', { style: STRIP_HINT_STYLE }, ticked ? t('strip.routedHint') : t('strip.tierHint')),
+        h('p', { style: STRIP_HINT_STYLE }, selectedProvider === PROVIDER_ROUTERPLUS ? t(ticked ? 'strip.routerplusHint' : 'strip.routerplusPendingHint') : ticked ? t('strip.routedHint') : t('strip.tierHint')),
         canSyncModels
           ? h(
               'div',
@@ -7914,6 +8385,18 @@ window.__ModuleLoader__.load({
      * `current` already holds the resolved default (provider, model, effort) and its
      * `pending` the in-flight choice.
      */
+    /**
+     * Whether the RouterPlus chip can read Session state from the Host. An empty origin
+     * is the normal same-origin case, so only a missing origin means the control API is
+     * unavailable. A missing Session id has nothing to read.
+     */
+    function routerPlusChipReadable(feedState, isRouterPlus, sessionId) {
+      return isRouterPlus === true
+        && feedState !== null && typeof feedState === 'object'
+        && typeof feedState.origin === 'string'
+        && typeof sessionId === 'string' && sessionId !== '';
+    }
+
     function TierChip(props) {
       const t = props.t;
       const feed = props.feed;
@@ -7960,6 +8443,8 @@ window.__ModuleLoader__.load({
       const modelKey = selection === null ? '' : selection.model;
 
       const [feedState, setFeedState] = React.useState(() => feed.snapshot());
+      const routeProvider = providerKindForRoute(feedState.data, providerKey);
+      const isRouterPlus = routeProvider === PROVIDER_ROUTERPLUS;
       const [open, setOpen] = React.useState(false);
       const [hovered, setHovered] = React.useState(false);
       const [focused, setFocused] = React.useState(false);
@@ -7994,6 +8479,9 @@ window.__ModuleLoader__.load({
          null before (or instead of) an answer. Null is also what an older Host's 404
          leaves behind, which is why the Tools cell is absent rather than an error. */
       const [toolsState, setToolsState] = React.useState(null);
+      const [rpState, setRpState] = React.useState(null);
+      const [promptPrice, setPromptPrice] = React.useState('');
+      const [completionPrice, setCompletionPrice] = React.useState('');
       /* This model's endpoints, or the empty list before (or instead of) an answer — the
          Provider pane still opens and still holds the row that clears a pin. */
       const [providerList, setProviderList] = React.useState(EMPTY_PROVIDER_LIST);
@@ -8037,7 +8525,7 @@ window.__ModuleLoader__.load({
         if (aliveRef.current) setProviderList(next);
       };
       /* The cell each drilled pane hands its keyboard back to, by pane id. */
-      const cellRefs = { tier: tierCellRef, precision: precisionCellRef, provider: providerCellRef, tools: toolsCellRef };
+      const cellRefs = { tier: tierCellRef, routing: tierCellRef, precision: precisionCellRef, provider: providerCellRef, tools: toolsCellRef };
       /* Where the next render should put the keyboard: the cell that opened the drilled
          pane, or the list of the pane just entered. The model picker works the same way. */
       const pendingFocusRef = React.useRef(null);
@@ -8088,6 +8576,38 @@ window.__ModuleLoader__.load({
         return feed.subscribe(() => setFeedState(feed.snapshot()));
       }, [feed]);
 
+      React.useEffect(() => {
+        setRpState(null);
+        if (!routerPlusChipReadable(feedState, isRouterPlus, sessionId)) return undefined;
+        setToolsState(null);
+        applyProviderList(EMPTY_PROVIDER_LIST);
+        setPromptPrice('');
+        setCompletionPrice('');
+        const controller = new AbortController();
+        const origin = feedState.origin;
+        const read = async (path) => {
+          try {
+            const response = await fetch(origin + CONTROL_PREFIX + path, { method: 'GET', mode: 'cors', cache: 'no-store', headers: { accept: 'application/json' }, signal: controller.signal });
+            return response.ok ? await readJsonSafe(response) : null;
+          } catch (error) { return null; }
+        };
+        void read('/routerplus/routing?session=' + encodeURIComponent(sessionId) + '&model=' + encodeURIComponent(modelKey)).then((payload) => {
+          if (controller.signal.aborted) return;
+          const routing = normalizeRouterPlusRoutingState(payload);
+          setRpState(routing);
+          const cap = routing === null ? null : routing.maxPrice;
+          setPromptPrice(cap && cap.prompt !== undefined ? String(cap.prompt) : '');
+          setCompletionPrice(cap && cap.completion !== undefined ? String(cap.completion) : '');
+        });
+        void read('/providers?model=' + encodeURIComponent(modelKey) + '&provider=routerplus').then((payload) => {
+          if (!controller.signal.aborted) applyProviderList(payload === null ? EMPTY_PROVIDER_LIST : normalizeProviderList(payload));
+        });
+        void read('/server-tools' + toolsQuery(sessionId, PROVIDER_ROUTERPLUS)).then((payload) => {
+          if (!controller.signal.aborted) setToolsState(normalizeToolsState(payload, PROVIDER_ROUTERPLUS));
+        });
+        return () => controller.abort();
+      }, [isRouterPlus, feedState.origin, sessionId, modelKey, providerKey]);
+
       /* A different provider is a different route: drop the open menu, the pending
          effort and the failure, and re-measure on the next open. */
       React.useEffect(() => {
@@ -8100,7 +8620,7 @@ window.__ModuleLoader__.load({
         setProviderQuery('');
         setError('');
         setAnchor(null);
-      }, [providerKey]);
+      }, [providerKey, routeProvider]);
 
       /*
        * Read this Session's preset from the Host. It is Session state, not config, so it
@@ -8110,6 +8630,7 @@ window.__ModuleLoader__.load({
        */
       React.useEffect(() => {
         const origin = feedState.origin;
+        if (isRouterPlus) return undefined;
         if (origin === null || typeof sessionId !== 'string' || sessionId === '') {
           setTierState(null);
           return undefined;
@@ -8137,7 +8658,7 @@ window.__ModuleLoader__.load({
             /* already aborted */
           }
         };
-      }, [feedState.origin, sessionId]);
+      }, [feedState.origin, sessionId, isRouterPlus]);
 
       /*
        * Read this Session's precision floor beside its preset, in a request of its own. The
@@ -8147,6 +8668,7 @@ window.__ModuleLoader__.load({
        */
       React.useEffect(() => {
         const origin = feedState.origin;
+        if (isRouterPlus) return undefined;
         if (origin === null || typeof sessionId !== 'string' || sessionId === '') {
           setPrecisionState(null);
           return undefined;
@@ -8173,7 +8695,7 @@ window.__ModuleLoader__.load({
             /* already aborted */
           }
         };
-      }, [feedState.origin, sessionId]);
+      }, [feedState.origin, sessionId, isRouterPlus]);
 
       /*
        * Read this Session's pinned endpoint beside its preset and its floor. A pin is the
@@ -8183,6 +8705,7 @@ window.__ModuleLoader__.load({
        */
       React.useEffect(() => {
         const origin = feedState.origin;
+        if (isRouterPlus) return undefined;
         if (origin === null || typeof sessionId !== 'string' || sessionId === '') {
           setProviderState(null);
           return undefined;
@@ -8209,7 +8732,7 @@ window.__ModuleLoader__.load({
             /* already aborted */
           }
         };
-      }, [feedState.origin, sessionId]);
+      }, [feedState.origin, sessionId, isRouterPlus]);
 
       /*
        * Read this Session's server tools beside its preset, floor and pin. A Host that
@@ -8220,6 +8743,7 @@ window.__ModuleLoader__.load({
        */
       React.useEffect(() => {
         const origin = feedState.origin;
+        if (isRouterPlus) return undefined;
         if (origin === null || typeof sessionId !== 'string' || sessionId === '') {
           setToolsState(null);
           return undefined;
@@ -8246,7 +8770,7 @@ window.__ModuleLoader__.load({
             /* already aborted */
           }
         };
-      }, [feedState.origin, sessionId]);
+      }, [feedState.origin, sessionId, isRouterPlus]);
 
       /*
        * Read this model's upstream endpoints, once per page: the list belongs to the model,
@@ -8258,6 +8782,7 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         const origin = feedState.origin;
         const base = baseModelId(modelKey);
+        if (isRouterPlus) return undefined;
         /* Which model the rows in state belong to, so the pane's own read can tell whether
            the answer it is holding is still for the model on screen. */
         providerModelRef.current = base;
@@ -8295,7 +8820,7 @@ window.__ModuleLoader__.load({
             /* already aborted */
           }
         };
-      }, [feedState.origin, modelKey]);
+      }, [feedState.origin, modelKey, isRouterPlus]);
 
       /*
        * Which facts an endpoint row states, read once per origin.
@@ -8415,7 +8940,7 @@ window.__ModuleLoader__.load({
          the Session has a selection, that selection's provider row exists, and the row is
          mounted from one of our targets (see `normalizeTargets`). */
       const data = feedState.data;
-      if (data === null || providerKey === '' || modelKey === '') return null;
+      if (data === null || providerKey === '' || modelKey === '' || typeof sessionId !== 'string' || sessionId === '') return null;
 
       const source = providerSourceOf(data, providerKey);
       if (source === null) return null;
@@ -8429,9 +8954,9 @@ window.__ModuleLoader__.load({
       const busy = pendingTier !== null || pendingPrecision !== null || pendingProvider !== null || pendingTools !== undefined;
       /* `chosen` is the preset this Session picked, empty while it follows the profile
          default; `preset` is what its next request will actually send. */
-      const activePreset = tierState === null ? 'none' : tierState.preset;
-      const chosenPreset = tierState === null || tierState.chosen === null ? '' : tierState.chosen;
-      const profileDefault = tierState === null ? 'none' : tierState.default;
+      const activePreset = isRouterPlus ? (rpState === null ? 'auto' : rpState.preset) : tierState === null ? 'none' : tierState.preset;
+      const chosenPreset = isRouterPlus ? (rpState === null ? '' : rpState.chosenPreset) : tierState === null || tierState.chosen === null ? '' : tierState.chosen;
+      const profileDefault = isRouterPlus ? (rpState === null ? 'auto' : rpState.default.preset) : tierState === null ? 'none' : tierState.default;
       /* The floor the chip badges. A pending pick reads optimistically (`pendingPrecision`),
          so the badge and the ticked row move on the press; the read-back then replaces it,
          or reverts to the confirmed floor when the POST fails. */
@@ -8454,7 +8979,7 @@ window.__ModuleLoader__.load({
       /* The pin the chip displays, read the same optimistic way: a pending write stands in
          for the confirmed one until the read-back settles it, and `''` is a pending clear.
          A pin owns the tier and the floor, so these two lines decide all three cells. */
-      const confirmedPin = providerPinForModel(providerState, modelKey);
+      const confirmedPin = isRouterPlus ? (rpState === null ? null : rpState.pin) : providerPinForModel(providerState, modelKey);
       const pinnedProvider = pendingProvider === null
         ? confirmedPin
         : pendingProvider === ''
@@ -8473,14 +8998,14 @@ window.__ModuleLoader__.load({
             : { ...toolsState, chosen: pendingTools, effective: pendingTools, inherited: false };
       /* Labels only. What each preset actually sends is explained once on the settings
          page; repeating it here would make every open menu a wall of text. */
-      const presetLabel = (id) => t('preset.' + id);
+      const presetLabel = (id) => t((isRouterPlus ? 'routerplus.preset.' : 'preset.') + id);
       /* `<preset label>` + `<precision short label>`, or the preset label alone while the floor is
          `any` — which is what keeps a chip nobody has configured pixel-identical to the one this
          plugin already shipped. The two halves stay apart so the floor can be painted in the
          caption tone, the way the model seat paints its effort. A pinned endpoint replaces
          both halves with the endpoint it fixes. */
-      const orPreset = openRouterPresetSlug(modelKey);
-      const badgeParts = orPreset !== ''
+      const orPreset = isRouterPlus ? '' : openRouterPresetSlug(modelKey);
+      const badgeParts = isRouterPlus ? routerPlusBadgeParts(t, presetLabel(activePreset), pinnedProvider) : orPreset !== ''
         ? chipBadgeParts(t, presetLabel(activePreset), { floor: shownFloor }, null, orPreset)
         : pinnedProvider !== null
         ? chipBadgeParts(t, presetLabel(activePreset), { floor: shownFloor }, pinnedProvider)
@@ -8492,7 +9017,7 @@ window.__ModuleLoader__.load({
         : badgeParts.label + ' ' + badgeParts.precision;
       const tierText = badge;
       /* The root cells always exist; the rows only matter once a cell has been pressed. */
-      const cells = chipRootCells(t, {
+      const cells = isRouterPlus ? routerPlusRootCells(t, { presetLabel, activePreset, pin: pinnedProvider, tools: shownTools }) : chipRootCells(t, {
         presetLabel: presetLabel,
         activePreset: activePreset,
         switchingPreset: pendingTier !== null,
@@ -8502,8 +9027,10 @@ window.__ModuleLoader__.load({
         tools: shownTools,
       });
       const rows = pane === CHIP_PANE_ROOT
-        ? []
-        : chipFacetRows(t, pane, {
+         ? []
+         : isRouterPlus && pane === 'routing' ? routerPlusRoutingRows(t, { defaultPreset: profileDefault, chosenPreset, presets: rpState === null ? [] : rpState.presets })
+         : isRouterPlus && pane === 'provider' ? providerFacetRows(t, { providerKind: routeProvider, providerList, providerFacts, pinnedTag, query: providerQuery })
+         : chipFacetRows(t, pane, {
             presetLabel: presetLabel,
             profileDefault: profileDefault,
             chosenPreset: chosenPreset,
@@ -8572,6 +9099,26 @@ window.__ModuleLoader__.load({
         const next = normalizePresetState(payload);
         if (next === null) throw new Error(t('strip.stalled'));
         return next;
+      };
+
+      const changeRouterPlus = async (patch) => {
+        if (busy) return;
+        setPendingTier('routerplus');
+        setError('');
+        try {
+          const payload = await postControl('/routerplus/routing', routerPlusRoutingBody(sessionId, modelKey, patch));
+          const next = normalizeRouterPlusRoutingState(payload);
+          if (next === null) throw new Error(t('strip.stalled'));
+          if (aliveRef.current) {
+            setRpState(next);
+            setPromptPrice(next.maxPrice && next.maxPrice.prompt !== undefined ? String(next.maxPrice.prompt) : '');
+            setCompletionPrice(next.maxPrice && next.maxPrice.completion !== undefined ? String(next.maxPrice.completion) : '');
+          }
+        } catch (exception) {
+          if (aliveRef.current) setError(unknownOutcomeMessage(t, exception));
+        } finally {
+          if (aliveRef.current) setPendingTier(null);
+        }
       };
 
       /* The body names both halves of the floor; the wire list is materialised by the relay
@@ -8699,8 +9246,8 @@ window.__ModuleLoader__.load({
          this Session and the relay merges it into the request's `tools` array. `null` hands
          the Session back to the profile default; `[]` is an explicit "none". */
       const postTools = async (tools) => {
-        const payload = await postControl('/server-tools', toolsPostBody(sessionId, tools));
-        const next = normalizeToolsState(payload);
+        const payload = await postControl('/server-tools', toolsPostBody(sessionId, tools, isRouterPlus ? routeProvider : undefined));
+        const next = normalizeToolsState(payload, isRouterPlus ? routeProvider : undefined);
         if (next === null) throw new Error(t('strip.stalled'));
         return next;
       };
@@ -8723,7 +9270,7 @@ window.__ModuleLoader__.load({
           pending = [];
         } else {
           const id = stringValue(value).trim();
-          if (!SERVER_TOOL_ID.test(id)) return;
+          if (!isServerToolId(id, routeProvider)) return;
           pending = current.effective.includes(id)
             ? current.effective.filter((entry) => entry !== id)
             : current.effective.concat(id);
@@ -8786,6 +9333,7 @@ window.__ModuleLoader__.load({
        * and a refusal leaves them alone.
        */
       const refreshProviderPane = () => {
+        if (isRouterPlus) return;
         const origin = feedState.origin;
         const base = baseModelId(modelKey);
         if (origin === null || base === '') return;
@@ -8827,12 +9375,12 @@ window.__ModuleLoader__.load({
         void (async () => {
           try {
             const response = await fetch(
-              origin + CONTROL_PREFIX + '/server-tools?session=' + encodeURIComponent(sessionId),
+              origin + CONTROL_PREFIX + '/server-tools' + toolsQuery(sessionId, isRouterPlus ? routeProvider : undefined),
               { method: 'GET', mode: 'cors', cache: 'no-store', headers: { accept: 'application/json' }, signal: controller.signal },
             );
             const payload = await readJsonSafe(response);
             if (!response.ok) return;
-            const next = normalizeToolsState(payload);
+            const next = normalizeToolsState(payload, isRouterPlus ? routeProvider : undefined);
             if (next !== null && aliveRef.current) setToolsState(next);
           } catch (error) {
             /* keep the rows already on screen */
@@ -8912,7 +9460,7 @@ window.__ModuleLoader__.load({
           else back();
           return;
         }
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !(isRouterPlus && event.target && event.target.tagName === 'INPUT')) {
           event.preventDefault();
           moveFocus(event.key === 'ArrowDown' ? 1 : -1);
         }
@@ -8926,6 +9474,13 @@ window.__ModuleLoader__.load({
            can be set in one visit, and the row's own tick is the feedback. */
         if (pane === 'tools') {
           void switchTools(row.value);
+          return;
+        }
+        if (isRouterPlus) {
+          if (pane === 'provider') void changeRouterPlus({ pin: row.value || null });
+          else if (pane === 'routing') void changeRouterPlus({ preset: row.value || null });
+          pendingFocusRef.current = from;
+          setPane(CHIP_PANE_ROOT);
           return;
         }
         if (pane === 'precision') void switchPrecision(row.value);
@@ -9049,10 +9604,10 @@ window.__ModuleLoader__.load({
                 : CHIP_SEARCH_STYLE,
             })
           : null,
-        h(
-          'div',
-          {
-            role: 'listbox',
+         h(
+           'div',
+           {
+             role: 'listbox',
             'aria-multiselectable': pane === 'tools' ? 'true' : undefined,
             'aria-label':
               pane === 'provider'
@@ -9064,16 +9619,26 @@ window.__ModuleLoader__.load({
                     : t('strip.tierAria', { name: name }),
             style: CHIP_LIST_STYLE,
           },
-          activeRows,
-        ),
-        pane === 'provider'
-          ? h('p', { style: CHIP_HINT_STYLE }, providerPaneHint(t, providerList, pinnedTag, providerQuery))
+           activeRows,
+         ),
+         isRouterPlus && pane === 'routing' ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '6px' } },
+           h('label', null, t('routerplus.price.prompt'), h('input', { type: 'number', min: 0, step: 'any', value: promptPrice, disabled: busy, onChange: (event) => setPromptPrice(event.target.value) })),
+           h('label', null, t('routerplus.price.completion'), h('input', { type: 'number', min: 0, step: 'any', value: completionPrice, disabled: busy, onChange: (event) => setCompletionPrice(event.target.value) })),
+           h(ActionButton, { label: t('routerplus.price.apply'), disabled: busy, onClick: () => {
+             const parsed = parseMaxPriceInputs(promptPrice, completionPrice);
+             if (!parsed.ok) setError(t('routerplus.price.invalid'));
+             else void changeRouterPlus({ maxPrice: parsed.maxPrice });
+           } }),
+           h(ActionButton, { label: t('routerplus.price.clear'), disabled: busy, onClick: () => { void changeRouterPlus({ maxPrice: null }); } }),
+         ) : null,
+         pane === 'provider'
+           ? h('p', { style: CHIP_HINT_STYLE }, isRouterPlus ? providerPaneHint(t, providerList, pinnedTag, providerQuery, routeProvider) : providerPaneHint(t, providerList, pinnedTag, providerQuery))
           : pane === 'precision'
             ? shownUnknown
               ? h('p', { style: CHIP_HINT_STYLE }, t('precision.unknownAdmitted'))
               : null
             : pane === 'tools'
-              ? h('p', { style: CHIP_HINT_STYLE }, t('tools.hint'))
+              ? h('p', { style: CHIP_HINT_STYLE }, t(isRouterPlus ? 'routerplus.tools.hint' : 'tools.hint'))
               : h('p', { style: CHIP_HINT_STYLE }, t('preset.hint')),
       );
 
@@ -9939,6 +10504,19 @@ window.__ModuleLoader__.load({
            `/status` answer and prove a section actually draws — the class of failure a
            source-text grep cannot see. */
         PageBody,
+        ProviderRouteStrip,
+        TierChip,
+        normalizeTargets,
+        providerKindForRoute,
+        normalizeRouterPlusRoutingState,
+        routerPlusRootCells,
+        routerPlusChipReadable,
+        routerPlusRoutingRows,
+        routerPlusRoutingBody,
+        routerPlusBadgeParts,
+        parseMaxPriceInputs,
+        toolsQuery,
+        toolsConfigBody,
         normalizePresetTable,
         /* The other profile default, read from the same `/targets` answer: null when the
            Host predates it, which is the page's gate on offering the control at all. */

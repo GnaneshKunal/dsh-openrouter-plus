@@ -162,6 +162,49 @@ test('synthesizeModel invents nothing the upstream did not report', () => {
   assert.deepEqual(synthesizeModel('a/named', { name: '  Named  ' }), { id: 'a/named', name: 'Named' })
 })
 
+test('synthesizeModel reads RouterPlus max_output_tokens', () => {
+  assert.deepEqual(synthesizeModel('a/routerplus', { max_output_tokens: 4096 }), {
+    id: 'a/routerplus',
+    maxTokens: 4096,
+  })
+  // Numeric strings are coerced, as on the OpenRouter path.
+  assert.deepEqual(synthesizeModel('a/routerplus', { max_output_tokens: '8192' }), {
+    id: 'a/routerplus',
+    maxTokens: 8192,
+  })
+})
+
+test('synthesizeModel prefers top_provider.max_completion_tokens, then max_output_tokens, then max_completion_tokens', () => {
+  assert.deepEqual(
+    synthesizeModel('a/precedence', {
+      top_provider: { max_completion_tokens: 1000 },
+      max_output_tokens: 2000,
+      max_completion_tokens: 3000,
+    }),
+    { id: 'a/precedence', maxTokens: 1000 },
+  )
+  assert.deepEqual(
+    synthesizeModel('a/precedence', { max_output_tokens: 2000, max_completion_tokens: 3000 }),
+    { id: 'a/precedence', maxTokens: 2000 },
+  )
+  assert.deepEqual(synthesizeModel('a/precedence', { max_completion_tokens: 3000 }), {
+    id: 'a/precedence',
+    maxTokens: 3000,
+  })
+  // An unusable higher-precedence value falls through to the next field.
+  assert.deepEqual(
+    synthesizeModel('a/precedence', { top_provider: { max_completion_tokens: 0 }, max_output_tokens: 2048 }),
+    { id: 'a/precedence', maxTokens: 2048 },
+  )
+})
+
+test('readLiveModels maps max_output_tokens from RouterPlus-style entries', () => {
+  const { models } = readLiveModels({
+    data: [{ id: 'anthropic/claude-sonnet-4.5', max_output_tokens: 64000 }],
+  })
+  assert.deepEqual(models, [{ id: 'anthropic/claude-sonnet-4.5', maxTokens: 64000 }])
+})
+
 test('the byte cap is exported for the caller that bounds the response', () => {
   assert.equal(MODEL_LISTING_MAX_BYTES, 8 * 1024 * 1024)
 })

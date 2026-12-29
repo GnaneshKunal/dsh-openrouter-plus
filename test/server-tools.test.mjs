@@ -183,3 +183,129 @@ test('isServerToolId accepts the catalog ids and rejects paths', () => {
   assert.equal(isServerToolId('openrouter:../etc'), false)
   assert.equal(isServerToolId('web_search'), false)
 })
+
+test('isServerToolId is provider-aware and isolates the two id sets', () => {
+  assert.equal(isServerToolId('tako:search', 'routerplus'), true)
+  assert.equal(isServerToolId('parallel:research', 'routerplus'), true)
+  assert.equal(isServerToolId('openrouter:web_search', 'routerplus'), false)
+  assert.equal(isServerToolId('tako:search'), false)
+  assert.equal(isServerToolId('tako:search', 'openrouter'), false)
+  assert.equal(isServerToolId('openrouter:web_search', 'openrouter'), true)
+  assert.equal(isServerToolId('openrouter:web_search', 'unknown'), false)
+  assert.equal(isServerToolId('tako:search', 'unknown'), false)
+})
+
+test('normalizeServerTools validates RouterPlus ids and parameters', () => {
+  const next = normalizeServerTools(
+    {
+      default: ['tako:search', 'openrouter:web_search', 'tako:search', 'parallel:nope', 'parallel:research'],
+      parameters: {
+        'tako:search': { max_uses: 4, sources: ['web'], effort: 'fast', count: 99, extra: true },
+        'parallel:search': { max_uses: 2 },
+        'parallel:research': { max_uses: 3, max_effort: 'medium' },
+        'openrouter:web_search': { engine: 'parallel' },
+        'tako:search:bad': { max_uses: 1 },
+      },
+    },
+    'routerplus',
+  )
+  assert.deepEqual(next.default, ['tako:search', 'parallel:research'])
+  assert.deepEqual(next.parameters, {
+    'tako:search': { max_uses: 4, sources: ['web'], effort: 'fast' },
+    'parallel:search': { max_uses: 2 },
+    // 3 calls at medium effort would exceed 100 seconds, so max_uses is clamped to 2.
+    'parallel:research': { max_uses: 2, max_effort: 'medium' },
+  })
+})
+
+test('normalizeServerTools drops RouterPlus ids from the OpenRouter preference', () => {
+  const next = normalizeServerTools({
+    default: ['tako:search', 'openrouter:datetime'],
+    parameters: { 'tako:search': { max_uses: 2 }, 'openrouter:datetime': { timezone: 'UTC' } },
+  })
+  assert.deepEqual(next.default, ['openrouter:datetime'])
+  assert.deepEqual(next.parameters, { 'openrouter:datetime': { timezone: 'UTC' } })
+})
+
+test('toolEntries normalizes RouterPlus parameters into fresh entries', () => {
+  const parameters = {
+    'tako:search': { max_uses: 4, effort: 'instant', count: 99 },
+    'parallel:research': { max_uses: 3, max_effort: 'medium' },
+    'openrouter:web_search': { engine: 'parallel' },
+  }
+  const entries = toolEntries(
+    ['tako:search', 'parallel:research', 'parallel:extract', 'openrouter:web_search'],
+    parameters,
+    'routerplus',
+  )
+  assert.deepEqual(entries, [
+    { type: 'tako:search', parameters: { max_uses: 4, effort: 'instant' } },
+    { type: 'parallel:research', parameters: { max_uses: 2, max_effort: 'medium' } },
+    { type: 'parallel:extract' },
+  ])
+  entries[0].parameters.max_uses = 9
+  assert.equal(parameters['tako:search'].max_uses, 4)
+})
+
+test('toolEntries rejects ids from the other provider', () => {
+  assert.deepEqual(toolEntries(['openrouter:web_search'], {}, 'routerplus'), [])
+  assert.deepEqual(toolEntries(['tako:search'], { 'tako:search': { max_uses: 2 } }), [])
+  assert.deepEqual(toolEntries(['tako:search'], { 'tako:search': { max_uses: 2 } }, 'unknown'), [])
+})
+
+test('mergeServerTools with RouterPlus preserves client tools and replaces by type', () => {
+  const clientTools = [
+    { type: 'function', function: { name: 'read_file' } },
+    { type: 'tako:search', parameters: { count: 1 } },
+    { type: 'openrouter:web_search', parameters: { engine: 'exa' } },
+  ]
+  const entries = [
+    { type: 'tako:search', parameters: { max_uses: 4 } },
+    { type: 'parallel:search' },
+    { type: 'openrouter:web_search', parameters: { engine: 'parallel' } },
+  ]
+  const merged = mergeServerTools(clientTools, entries, 'routerplus')
+  assert.equal(merged.changed, true)
+  assert.deepEqual(merged.tools, [
+    clientTools[0],
+    { type: 'tako:search', parameters: { max_uses: 4 } },
+    clientTools[2],
+    { type: 'parallel:search' },
+  ])
+})
+
+test('mergeServerTools rejects ids from another provider', () => {
+  const openrouterTools = [{ type: 'openrouter:web_search', parameters: { engine: 'exa' } }]
+  const routerplusTools = [{ type: 'tako:search', parameters: { count: 1 } }]
+  assert.deepEqual(mergeServerTools(openrouterTools, [{ type: 'tako:search' }], 'openrouter'), {
+    tools: openrouterTools,
+    changed: false,
+  })
+  assert.deepEqual(mergeServerTools(routerplusTools, [{ type: 'openrouter:web_search' }], 'routerplus'), {
+    tools: routerplusTools,
+    changed: false,
+  })
+})
+
+test('applyServerTools writes RouterPlus entries and respects provider isolation', () => {
+  const body = { model: 'x', tools: [{ type: 'function', function: { name: 'read_file' } }] }
+  assert.equal(applyServerTools(body, [{ type: 'tako:search', parameters: { max_uses: 2 } }], 'routerplus'), true)
+  assert.deepEqual(body.tools, [
+    { type: 'function', function: { name: 'read_file' } },
+    { type: 'tako:search', parameters: { max_uses: 2 } },
+  ])
+  assert.equal(applyServerTools(body, [{ type: 'openrouter:web_search' }], 'routerplus'), false)
+  assert.equal(body.tools.length, 2)
+  const repeated = { tools: [{ type: 'parallel:search', parameters: { max_uses: 2 } }] }
+  assert.equal(applyServerTools(repeated, [{ type: 'parallel:search', parameters: { max_uses: 2 } }], 'routerplus'), false)
+})
+
+test('parseToolsCatalog stays OpenRouter-only', () => {
+  const parsed = parseToolsCatalog({
+    data: [
+      { id: 'tako:search', name: 'Tako', status: 'active' },
+      { id: 'openrouter:web_search', name: 'Web search', status: 'active' },
+    ],
+  })
+  assert.deepEqual(parsed.tools.map((tool) => tool.id), ['openrouter:web_search'])
+})

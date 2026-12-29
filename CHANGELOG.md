@@ -5,6 +5,67 @@ Notable changes to `dsh-openrouter-plus`. Format follows
 [SemVer](https://semver.org/), and the project stays below 1.0 while the routing presets and
 the config keys can still change.
 
+## [0.12.0] — 2026-12-29
+
+### Added
+
+- **RouterPlus as a second provider kind.** Each relay target now stores `provider: openrouter |
+  routerplus`. The switch on a provider row and the target registry default it from the hostname
+  (`openrouter.ai` → `openrouter`, `routerplus.com` and `api-in.routerplus.com` → `routerplus`),
+  and the stored value can be changed explicitly for custom gateways. Existing targets without the
+  field detect it from the hostname, with unknown custom hosts defaulting to OpenRouter. The
+  global upstream has its own `provider` field too.
+- **RouterPlus routing controls.** A RouterPlus Session has its own routing facet: `Auto`,
+  `Cheapest` (`provider.sort: "price"`), `No fallback` (`allow_fallbacks: false`), `Strict
+  parameters` (`require_parameters: true`), a provider pin (`only` + `allow_fallbacks: false`) and
+  a per-million price cap (`max_price`). New control routes:
+  `GET/POST /__openrouter-plus/routerplus/routing`,
+  `POST /__openrouter-plus/routerplus/routing/default`, and
+  `GET /__openrouter-plus/routerplus/usage`. Session choices are memory-only. Profile defaults are
+  `routerplus.defaultPreset` and `routerplus.maxPrice`.
+- **RouterPlus model sync.** Live model discovery reads the authenticated `/v1/models` with the
+  route's key, merges `https://app.routerplus.com/api/models.json` for context windows, output
+  limits, input modalities and prices, filters to chat models, skips `rp-` aliases, and accepts
+  ids with or without `/`.
+- **RouterPlus provider listing.** `GET /__openrouter-plus/providers?provider=routerplus&model=…`
+  returns the public catalog's provider rows with prices, dialect, prompt retention and ZDR.
+  Speed, uptime and precision stay null because RouterPlus does not publish those facts in the
+  catalog.
+- **RouterPlus server tools.** The seven RouterPlus server tools (`tako:search` and six
+  `parallel:*` tools) have static parameter schemas, validation, catalog parsing from
+  `/api/tools.json`, and separate per-provider defaults under `routerplus.serverTools`. Session
+  choices are namespaced by provider.
+- **RouterPlus telemetry and generation audit.** Responses record `x-request-id`, `x-tm-provider`,
+  `x-tm-attempts`, `x-tm-served-by`, `x-tm-upstream-model`, `x-tm-dropped-params`,
+  `x-tm-route-role`, `x-tm-dedicated-endpoint`, `x-tm-auto-cache`, remaining RPM/TPM and error
+  class. When cost or provider is missing, or attempts exceed one, the relay reads
+  `GET /v1/generation?id=<request-id>` and fills only missing fields. Metrics carry provider
+  kind, attempts and RouterPlus audit fields. RouterPlus targets get an `x-session-id` cache
+  affinity header when a Session id is known.
+- **New modules:** `lib/routerplus.js`, `lib/routerplus-tools.js`, `lib/routerplus-usage.js`, and
+  `docs/ROUTERPLUS.md`.
+
+### Fixed
+
+- **Per-Session RouterPlus state reaches the relay.** pi-ai sends no Session header for a
+  RouterPlus row pointed at the loopback relay, so the relay recorded no Session and skipped the
+  Session's routing preset, provider pin, price cap and server tools. A
+  `llm-pi-ai/request-headers` listener now adds `x-session-id` for relay-bound routes. The
+  RouterPlus server-tool note also tells the model to call provider tools directly instead of
+  through `run_code`.
+
+### Compatibility
+
+- OpenRouter's `service_tier`, throughput sort, `:floor` variants, precision floor, endpoint
+  listing and `@preset` handling remain OpenRouter-only. They are not sent to RouterPlus targets.
+- Keys captured for one upstream are never reused for another upstream.
+- The existing `serverTools` config key keeps its OpenRouter meaning. RouterPlus settings live
+  under `routerplus`.
+- RouterPlus sends some metadata as HTTP trailers on streamed server-tool responses. The relay's
+  fetch client cannot read trailers, so `x-tm-dropped-params` from those responses can be missing.
+  Provider and token fields are recovered from the generation audit, and the tool count comes from
+  `usage.server_tool_use` in the response body.
+
 ## [0.11.0] — 2026-12-29
 
 ### Added
