@@ -1994,8 +1994,9 @@ export function apply(ctx, rawConfig) {
       const functions = effective.map((id) => id.replace(':', '_')).join(', ')
       return [
         `RouterPlus server tools selected for this Session: ${names}.`,
-        'If they appear in your tool list, they are model-callable server tools run by RouterPlus, not DSH/Parallel MCP tools.',
-        `Call them directly for current information. Their model-visible function names are ${functions}.`,
+        'They are provider-side tools: RouterPlus runs them inside the request, and DSH never sees the call.',
+        `Call them directly as top-level tool calls with the model-visible names ${functions}; do not call them through run_code or tools.*.`,
+        'Do not fall back to Parallel MCP for a task these tools cover while they are selected.',
         'Do not treat "no web search" as forbidding them; if the user forbids all search, obey.',
       ].join(' ')
     }
@@ -2781,6 +2782,31 @@ export function apply(ctx, rawConfig) {
     if (!mountId) return null
     const tier = rest.length > 2 && KNOWN_TIERS.includes(rest[1]) ? rest[1] : null
     return { targetId: mountId, tier }
+  }
+
+  /**
+   * Add the Session id to relay-bound inference requests when pi-ai does not.
+   *
+   * pi-ai sends `x-session-id` only for a route it detects as OpenRouter, or when
+   * the route opts in through `compat.sendSessionAffinityHeaders`. A RouterPlus
+   * row points at the loopback relay, so pi-ai detects neither. Without this
+   * header the relay cannot resolve the Session's routing preset, provider pin,
+   * price cap or server tools. A caller-provided header always wins.
+   */
+  function attachSessionHeader(request, headers) {
+    try {
+      if (request === null || typeof request !== 'object') return
+      const baseURL = typeof request.baseURL === 'string' ? request.baseURL : ''
+      const sessionId = typeof request.sessionId === 'string' ? request.sessionId.trim() : ''
+      if (baseURL === '' || sessionId === '') return
+      const mount = relayMountOf(baseURL)
+      if (mount === null || ownTargets()[mount.targetId] === undefined) return
+      if (headers === null || typeof headers !== 'object' || typeof headers.set !== 'function') return
+      if (typeof headers.has === 'function' && headers.has('x-session-id')) return
+      headers.set('x-session-id', sessionId)
+    } catch {
+      /* Header preparation must never fail an inference call. */
+    }
   }
 
   // ── live model listing ───────────────────────────────────────────────────
@@ -4445,6 +4471,13 @@ export function apply(ctx, rawConfig) {
        next admitted step. */
     if (typeof ctx.on === 'function') {
       unwatch.push(
+        /* pi-ai does not send a Session header for a RouterPlus row pointed at the
+           loopback relay. Add it here so per-Session routing and server tools work. */
+        ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
+          const prepared = next()
+          attachSessionHeader(request, prepared)
+          return prepared
+        }),
         ctx.on('agent/created', async ({ agent }) => {
           try {
             const sessionId = agent !== null && agent !== undefined && agent.session !== null && agent.session !== undefined

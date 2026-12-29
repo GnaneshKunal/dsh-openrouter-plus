@@ -45,6 +45,15 @@ the config keys can still change.
 - **New modules:** `lib/routerplus.js`, `lib/routerplus-tools.js`, `lib/routerplus-usage.js`, and
   `docs/ROUTERPLUS.md`.
 
+### Fixed
+
+- **Per-Session RouterPlus state reaches the relay.** pi-ai sends no Session header for a
+  RouterPlus row pointed at the loopback relay, so the relay recorded no Session and skipped the
+  Session's routing preset, provider pin, price cap and server tools. A
+  `llm-pi-ai/request-headers` listener now adds `x-session-id` for relay-bound routes. The
+  RouterPlus server-tool note also tells the model to call provider tools directly instead of
+  through `run_code`.
+
 ### Compatibility
 
 - OpenRouter's `service_tier`, throughput sort, `:floor` variants, precision floor, endpoint

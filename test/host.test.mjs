@@ -56,6 +56,8 @@ function createFakeContext(options = {}) {
   const disposers = []
   /** @type {string[]} */
   const logs = []
+  /** @type {Map<string, Function[]>} */
+  const listeners = new Map()
   const sink = (level) => (...args) => logs.push(`${level}: ${args.map(String).join(' ')}`)
   return {
     ctx: {
@@ -67,7 +69,18 @@ function createFakeContext(options = {}) {
         if (name === 'commands') return options.commands
         return undefined
       },
-      on: () => () => {},
+      on(event, handler) {
+        if (typeof handler !== 'function') return () => {}
+        const list = listeners.get(event) ?? []
+        list.push(handler)
+        listeners.set(event, list)
+        return () => {
+          const current = listeners.get(event)
+          if (current === undefined) return
+          const index = current.indexOf(handler)
+          if (index >= 0) current.splice(index, 1)
+        }
+      },
       effect(fn) {
         const disposer = fn()
         if (typeof disposer === 'function') disposers.push(disposer)
@@ -75,6 +88,7 @@ function createFakeContext(options = {}) {
       },
     },
     logs,
+    listeners,
     async dispose() {
       for (const dispose of disposers.reverse()) await dispose()
     },
@@ -3152,7 +3166,7 @@ function stubRouterPlusPublic(t, { catalog = ROUTERPLUS_CATALOG, tools = ROUTERP
 /** Boot a plugin with an editor row and a credential resolver. */
 async function bootEditorPlugin(t, { port, config = {}, providers = {}, credentials = {} }) {
   const editor = createFakeEditor([ownRow({ host: '127.0.0.1', port, ...config }), piAiRow(providers)])
-  const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  const { ctx, dispose, listeners } = createFakeContext({ configEditor: editor })
   t.after(dispose)
   const realGet = ctx.get
   ctx.get = (name) => (name === 'credentials'
@@ -3169,7 +3183,7 @@ async function bootEditorPlugin(t, { port, config = {}, providers = {}, credenti
       return false
     }
   })
-  return { origin, editor, port }
+  return { origin, editor, port, ctx, listeners }
 }
 
 test('normalizeConfig records provider kinds and RouterPlus defaults', () => {
@@ -3486,6 +3500,96 @@ test('RouterPlus server tools catalog, Session choice and config stay separate f
   const inherited = await (await fetch(`${toolsUrl}?provider=routerplus&session=s2`)).json()
   assert.deepEqual(inherited.effective, ['parallel:search'])
   assert.deepEqual(inherited.parameters['parallel:search'], { max_uses: 3, mode: 'advanced' })
+})
+
+test('relay-bound RouterPlus requests carry the Session id when pi-ai does not send one', async (t) => {
+  const port = await freePort()
+  const { listeners } = await bootEditorPlugin(t, {
+    port,
+    config: {
+      targets: {
+        rp: { upstream: 'https://api.routerplus.com/v1', tier: null, provider: 'routerplus' },
+      },
+    },
+    providers: {
+      routerplus: {
+        displayName: 'RouterPlus',
+        api: 'openai-completions',
+        apiKeyEnv: 'ROUTERPLUS_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/rp/v1`,
+        models: [{ id: 'deepseek/deepseek-v4.1-flash-1214', name: 'DeepSeek' }],
+      },
+    },
+  })
+  const hooks = listeners.get('llm-pi-ai/request-headers') ?? []
+  assert.equal(hooks.length, 1)
+  const run = (request, headers = new Headers()) => hooks[0](request, headers, () => headers)
+  const routed = run({
+    provider: 'routerplus',
+    model: 'deepseek/deepseek-v4.1-flash-1214',
+    baseURL: `http://127.0.0.1:${port}/t/rp/v1`,
+    sessionId: 'session-abc',
+  })
+  assert.equal(routed.get('x-session-id'), 'session-abc')
+  const explicit = new Headers({ 'x-session-id': 'session-explicit' })
+  run({
+    provider: 'routerplus',
+    model: 'deepseek/deepseek-v4.1-flash-1214',
+    baseURL: `http://127.0.0.1:${port}/t/rp/v1`,
+    sessionId: 'session-abc',
+  }, explicit)
+  assert.equal(explicit.get('x-session-id'), 'session-explicit', 'a caller-provided Session header wins')
+  const direct = run({
+    provider: 'routerplus',
+    model: 'deepseek/deepseek-v4.1-flash-1214',
+    baseURL: 'https://api.routerplus.com/v1',
+    sessionId: 'session-abc',
+  })
+  assert.equal(direct.get('x-session-id'), null, 'a non-relay endpoint gets no Session header')
+  const noSession = run({
+    provider: 'routerplus',
+    model: 'deepseek/deepseek-v4.1-flash-1214',
+    baseURL: `http://127.0.0.1:${port}/t/rp/v1`,
+  })
+  assert.equal(noSession.get('x-session-id'), null, 'no Session id means no header')
+})
+
+test('the RouterPlus server-tool note sends the model to direct provider calls', async (t) => {
+  const port = await freePort()
+  const editor = createFakeEditor([
+    ownRow({
+      host: '127.0.0.1',
+      port,
+      routerplus: { serverTools: { default: ['parallel:search'], parameters: {} } },
+    }),
+    piAiRow({ routerplus: { api: 'openai-completions', apiKeyEnv: 'ROUTERPLUS_KEY', baseURL: `http://127.0.0.1:${port}/t/rp/v1`, models: [] } }),
+  ])
+  const { ctx, dispose } = createFakeContext({ configEditor: editor })
+  /** @type {Record<string, Function[]>} */
+  const handlers = {}
+  ctx.on = (name, handler) => {
+    ;(handlers[name] ??= []).push(handler)
+    return () => {}
+  }
+  t.after(dispose)
+  apply(ctx, editor.rows[0].entry.options.config)
+  const origin = `http://127.0.0.1:${port}`
+  await waitFor(async () => {
+    try {
+      return (await fetch(`${origin}/__openrouter-plus/health`)).ok
+    } catch {
+      return false
+    }
+  })
+  const messages = []
+  const agent = { session: { id: 's1' }, inject: (message) => messages.push(message) }
+  await handlers['agent/created'][0]({ agent })
+  assert.equal(messages.length, 1)
+  const note = messages[0].content[0].text
+  assert.match(note, /parallel_search/)
+  assert.match(note, /top-level tool calls/)
+  assert.match(note, /not call them through run_code or tools\.\*/)
+  assert.match(note, /Parallel MCP/)
 })
 
 test('RouterPlus usage endpoint reads balance and limits with the route key', async (t) => {

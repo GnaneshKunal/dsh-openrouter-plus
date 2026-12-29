@@ -75,6 +75,16 @@ tools into `tools[]`; RouterPlus runs them for the model. Server tools require a
 key and catalog models. A request that uses them can run for up to 150 seconds and returns the
 finished answer after the tool turns finish.
 
+The Host adds `x-session-id` to relay-bound inference requests when the provider adapter does not
+send one. This is required because pi-ai detects only OpenRouter routes, not a RouterPlus row
+pointed at the loopback relay. Without the header the relay cannot resolve the Session's server
+tools or routing preset.
+
+RouterPlus server tools are provider-side tools. The model calls them directly by their
+provider-normalized names (`parallel_search`, `parallel_extract`, and so on), not through the
+`run_code` SDK. The Host injects a note with the selected names, and the model must prefer them
+over Parallel MCP while they are selected.
+
 OpenRouter and RouterPlus tool settings are stored separately: `serverTools` for OpenRouter and
 `routerplus.serverTools` for RouterPlus. Session choices are namespaced by provider.
 
