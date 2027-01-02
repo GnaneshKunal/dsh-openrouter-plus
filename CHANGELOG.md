@@ -5,6 +5,28 @@ Notable changes to `dsh-openrouter-plus`. Format follows
 [SemVer](https://semver.org/), and the project stays below 1.0 while the routing presets and
 the config keys can still change.
 
+## [Unreleased]
+
+### Added
+
+- **Session header cost.** A compact readout in `conversation.session.header.actions` sits after the mode badge and shows the
+  current Session's cost. A base Session includes every descendant subagent Session; a subagent
+  Session shows its own subtree. Forks, side chats and rewinds are not rolled in. The hover text
+  names the own/subagent split, and a click opens the full breakdown: total/own/subagent
+  requests and tokens, and each billed subagent Session with its catalog title and name.
+- **RouterPlus Pass inference cost.** Pass calls report `cost_usd: 0` and carry
+  `inference_cost_usd` in the generation audit. Session and response totals use that inference
+  value when the charged amount is zero, so Pass Sessions no longer read as `$0.00`.
+- **Response cost line.** A quiet line at the end of each completed assistant response totals the
+  relay-billed model calls mapped to that turn, including intermediate tool-call steps. Clicking
+  it opens per-model and per-call detail: input/output/cache/reasoning tokens, provider, tier,
+  time and cost.
+- **`GET /__openrouter-plus/session-usage?session=<id>`** returns own, subagent, total and turn
+  buckets plus the `subagentSessions` detail rows. Message costs are matched to finalized assistant messages by exact reported token usage
+  and chronology, then persisted in a bounded `message-costs.json` beside `usage.json`.
+- **`GET /__openrouter-plus/turn-cost?session=<id>&turn=<n>`** returns the models and individual
+  model calls behind one completed response.
+
 ## [0.12.0] — 2026-12-29
 
 ### Added

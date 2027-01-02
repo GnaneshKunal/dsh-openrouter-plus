@@ -45,6 +45,13 @@ import { normalizeReasoningEfforts } from './lib/reasoning.js'
 import { createAutoRepair } from './lib/auto-repair.js'
 import { readUsageStoreSync, usageStorePath, writeUsageStore, writeUsageStoreSync } from './lib/usage-store.js'
 import {
+  MESSAGE_COST_LIMIT,
+  messageCostStorePath,
+  readMessageCostStoreSync,
+  writeMessageCostStore,
+  writeMessageCostStoreSync,
+} from './lib/message-costs.js'
+import {
   SERVER_TOOL_LIMIT,
   TOOLS_TTL_MS,
   fetchToolsCatalog,
@@ -993,8 +1000,61 @@ export function apply(ctx, rawConfig) {
     })
   }
 
+  // ── per-message cost ledger ───────────────────────────────────────────────
+  // A message id is assigned by the agent loop after the relayed call returns. The
+  // Host matches the two by the exact reported token usage and timing, then keeps
+  // the pair here so a reload does not detach earlier messages from their cost.
+  const messageCostsPath = messageCostStorePath()
+  /** @type {Map<string, { id: string, session: string, turn: number|null, costUsd: number, at: number, model: string, promptTokens: number, completionTokens: number }>} */
+  const messageCosts = new Map()
+  const persistedMessageCosts = readMessageCostStoreSync(messageCostsPath)
+  if (persistedMessageCosts !== null) {
+    for (const row of persistedMessageCosts.messages) messageCosts.set(row.id, row)
+    log('info', 'restored per-message costs', { messages: messageCosts.size })
+  }
+  /* RouterPlus Pass calls stored before this build carry costUsd 0 on the message
+     ledger. The persisted recent ring has their inference value and exact start/token
+     identity; use it to repair those rows once at boot. */
+  if (persistedUsage !== null && Array.isArray(persistedUsage.recent)) {
+    const inferenceByCall = new Map()
+    const recentByCall = new Map()
+    for (const row of persistedUsage.recent) {
+      if (row === null || typeof row !== 'object') continue
+      if (typeof row.sessionId === 'string' && row.sessionId !== '') {
+        const key = `${row.sessionId}\u0000${row.at}\u0000${row.promptTokens}\u0000${row.completionTokens}`
+        if (!recentByCall.has(key)) recentByCall.set(key, row)
+      }
+      const inference = Number(row.inferenceCostUsd)
+      if (!(inference > 0) || Number(row.costUsd) > 0 || typeof row.sessionId !== 'string') continue
+      inferenceByCall.set(`${row.sessionId}\u0000${row.at}\u0000${row.promptTokens}\u0000${row.completionTokens}`, inference)
+    }
+    if (recentByCall.size > 0) {
+      for (const row of messageCosts.values()) {
+        const key = `${row.session}\u0000${row.at}\u0000${row.promptTokens}\u0000${row.completionTokens}`
+        if (row.costUsd === 0) {
+          const value = inferenceByCall.get(key)
+          if (value !== undefined && value > 0) row.costUsd = value
+        }
+        /* Ledger rows written before call-detail fields existed gain cache/provider
+           data from the recent ring while that call is still in its last 50 entries. */
+        const recent = recentByCall.get(key)
+        if (recent === undefined) continue
+        if (!(Number(row.cacheReadTokens) > 0) && Number(recent.cacheReadTokens) > 0) row.cacheReadTokens = recent.cacheReadTokens
+        if (!(Number(row.cacheWriteTokens) > 0) && Number(recent.cacheWriteTokens) > 0) row.cacheWriteTokens = recent.cacheWriteTokens
+        if (!(Number(row.reasoningTokens) > 0) && Number(recent.reasoningTokens) > 0) row.reasoningTokens = recent.reasoningTokens
+        if (typeof row.providerName !== 'string' || row.providerName === '') row.providerName = typeof recent.providerName === 'string' ? recent.providerName : ''
+        if (typeof row.servedTier !== 'string' || row.servedTier === '') row.servedTier = typeof recent.servedTier === 'string' ? recent.servedTier : ''
+        if (typeof row.preset !== 'string' || row.preset === '') row.preset = typeof recent.preset === 'string' ? recent.preset : ''
+        if (typeof row.genId !== 'string' || row.genId === '') row.genId = typeof recent.genId === 'string' ? recent.genId : ''
+      }
+    }
+  }
+
   /** @type {ReturnType<typeof setTimeout> | null} */
   let usageWriteTimer = null
+
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let messageCostWriteTimer = null
 
   /** Write the day table now: used by the debounce and on dispose. */
   function flushUsage() {
@@ -1007,6 +1067,34 @@ export function apply(ctx, rawConfig) {
     // a request from creating an empty file in the user's home directory.
     if (state.days.length === 0) return Promise.resolve(true)
     return writeUsageStore(usagePath, state)
+  }
+
+  /** The persisted message ledger, oldest first so trimming keeps the newest rows. */
+  function exportMessageCosts() {
+    return {
+      version: 1,
+      messages: [...messageCosts.values()].sort((left, right) => left.at - right.at),
+    }
+  }
+
+  /** Write the message ledger now: used by the debounce and on dispose. */
+  function flushMessageCosts() {
+    if (messageCostWriteTimer !== null) {
+      clearTimeout(messageCostWriteTimer)
+      messageCostWriteTimer = null
+    }
+    if (messageCosts.size === 0) return Promise.resolve(true)
+    return writeMessageCostStore(messageCostsPath, exportMessageCosts())
+  }
+
+  /** Coalesce a multi-step turn's message cost writes into one. */
+  function scheduleMessageCostWrite() {
+    if (messageCostWriteTimer !== null) return
+    messageCostWriteTimer = setTimeout(() => {
+      messageCostWriteTimer = null
+      flushMessageCosts().catch(() => {})
+    }, 250)
+    messageCostWriteTimer.unref?.()
   }
 
   /**
@@ -1191,6 +1279,14 @@ export function apply(ctx, rawConfig) {
     }
     const state = metrics.exportState()
     if (state.days.length > 0) writeUsageStoreSync(usagePath, state)
+  })
+
+  ctx.effect(() => () => {
+    if (messageCostWriteTimer !== null) {
+      clearTimeout(messageCostWriteTimer)
+      messageCostWriteTimer = null
+    }
+    if (messageCosts.size > 0) writeMessageCostStoreSync(messageCostsPath, exportMessageCosts())
   })
 
   /** Live state the control endpoints report. @type {{ error: string|undefined }} */
@@ -1897,6 +1993,571 @@ export function apply(ctx, rawConfig) {
       for (const [key] of oldest.slice(0, sessionParents.size - 400)) sessionParents.delete(key)
     }
     return parent
+  }
+
+  /**
+   * Cached session header facts used by the session cost rollup. Only subagent edges
+   * (`origin === 'subagent'`) roll up: forks, side chats and rewinds keep their own bill.
+   */
+  let sessionLineageCache = { signature: '', at: 0, map: new Map() }
+  const SESSION_LINEAGE_TTL_MS = 15000
+
+  /**
+   * Fold one session-shaped value (`{ header }` or a header) into the lineage table.
+   * @param {any} value
+   * @param {Map<string, { parent: string, origin: string }>} map
+   */
+  function addSessionLineage(value, map) {
+    if (value === null || value === undefined || typeof value !== 'object') return
+    const header = value.header !== null && typeof value.header === 'object' ? value.header : value
+    const id = typeof header.id === 'string' && header.id !== ''
+      ? header.id
+      : typeof value.id === 'string' ? value.id : ''
+    if (id === '') return
+    const parentValue = header.parentSession ?? header.parentSessionId
+      ?? value.parentSessionId ?? value.parentSession
+    const originValue = header.origin ?? value.origin
+    const parent = typeof parentValue === 'string' ? parentValue.trim() : ''
+    const origin = typeof originValue === 'string' ? originValue.trim() : ''
+    const existing = map.get(id) ?? { parent: '', origin: '' }
+    if (parent !== '') existing.parent = parent
+    if (origin !== '') existing.origin = origin
+    map.set(id, existing)
+  }
+
+  /**
+   * Resolve parent + origin for the billed sessions and the requested one. DSH exposes
+   * the complete corpus through `sessionQuery.listSessions()`; the live store and a
+   * per-id lookup are fallbacks for Hosts without it. The wait is bounded because a
+   * header poll must not queue behind a busy model turn.
+   *
+   * @param {string[]} ids
+   * @returns {Promise<Map<string, { parent: string, origin: string }>>}
+   */
+  async function readSessionLineage(ids) {
+    const map = new Map()
+    let complete = false
+    const service = (name) => {
+      try {
+        return typeof ctx.get === 'function' ? (ctx.get(name) ?? ctx[name]) : ctx[name]
+      } catch {
+        return undefined
+      }
+    }
+    const sessions = service('sessions')
+    const query = service('sessionQuery')
+    if (sessions !== undefined && sessions !== null && typeof sessions.list === 'function') {
+      try {
+        const rows = await sessions.list()
+        if (Array.isArray(rows)) for (const row of rows) addSessionLineage(row, map)
+      } catch {
+        /* a partially readable store still answers what it can */
+      }
+    }
+    if (query !== undefined && query !== null && typeof query.listSessions === 'function') {
+      let timer = null
+      try {
+        const records = await Promise.race([
+          query.listSessions(),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(null), 1000)
+            timer.unref?.()
+          }),
+        ])
+        if (Array.isArray(records)) {
+          complete = true
+          for (const record of records) addSessionLineage(record, map)
+        }
+      } catch {
+        /* fall through to live lookups */
+      } finally {
+        if (timer !== null) clearTimeout(timer)
+      }
+    }
+    for (const id of ids) {
+      if (map.has(id) || sessions === undefined || sessions === null) continue
+      let session
+      for (const method of ['get', 'session', 'resolve', 'find', 'read', 'load', 'peek']) {
+        if (typeof sessions[method] !== 'function') continue
+        try {
+          session = await sessions[method](id)
+        } catch {
+          session = undefined
+        }
+        if (session !== undefined && session !== null) break
+      }
+      if (session !== undefined && session !== null) addSessionLineage(session, map)
+    }
+    return { map, complete }
+  }
+
+  /**
+   * The lineage table for this candidate set. New billed sessions change the
+   * signature and refresh immediately; a known set keeps the table for a short TTL so
+   * a three-second header poll does not enumerate the session corpus each time.
+   *
+   * @param {string[]} ids
+   */
+  async function sessionLineageFor(ids) {
+    const signature = [...ids].sort().join('\n')
+    const now = Date.now()
+    if (sessionLineageCache.signature === signature && now - sessionLineageCache.at < SESSION_LINEAGE_TTL_MS) {
+      return sessionLineageCache.map
+    }
+    const result = await readSessionLineage(ids)
+    /* A timed-out corpus read still answers from live sessions, but must not stay
+       cached as if it were the complete lineage table. */
+    if (result.complete) sessionLineageCache = { signature, at: now, map: result.map }
+    return result.map
+  }
+
+  /** @param {number} value */
+  function roundUsageMoney(value) {
+    return Math.round(value * 1e9) / 1e9
+  }
+
+  /** @param {{ requests:number, promptTokens:number, completionTokens:number, costUsd:number }} target */
+  function emptySessionCost() {
+    return { requests: 0, promptTokens: 0, completionTokens: 0, costUsd: 0 }
+  }
+
+  /**
+   * @param {{ requests:number, promptTokens:number, completionTokens:number, costUsd:number }} target
+   * @param {{ requests?:number, promptTokens?:number, completionTokens?:number, costUsd?:number }} row
+   */
+  function addSessionCost(target, row) {
+    target.requests += Number.isFinite(row.requests) ? row.requests : 0
+    target.promptTokens += Number.isFinite(row.promptTokens) ? row.promptTokens : 0
+    target.completionTokens += Number.isFinite(row.completionTokens) ? row.completionTokens : 0
+    target.costUsd += effectiveSessionCost(row)
+  }
+
+  /**
+   * What a Session row should show as cost: the amount charged, plus the inference
+   * value of RouterPlus Pass calls that reported cost_usd 0. The two are disjoint:
+   * `inferenceCostUsd` is only accumulated for zero-cost rows.
+   *
+   * @param {{ costUsd?: unknown, inferenceCostUsd?: unknown }} row
+   */
+  function effectiveSessionCost(row) {
+    const billed = Number.isFinite(row.costUsd) ? row.costUsd : 0
+    const inference = Number.isFinite(row.inferenceCostUsd) ? row.inferenceCostUsd : 0
+    return billed + inference
+  }
+
+  /**
+   * Cost for one Session and every subagent Session beneath it. A base Session's total
+   * includes its own billed calls plus all descendant subagents; a subagent Session
+   * answers for its own subtree. Turns on the answer are the direct Session's own
+   * relayed calls, grouped by the turn that produced each finalized message.
+   *
+   * @param {string} sessionId
+   */
+  async function sessionCostAnswer(sessionId) {
+    const snapshot = metrics.snapshot()
+    const bySession = new Map((snapshot.bySession ?? []).map((row) => [row.session, row]))
+    const lineage = await sessionLineageFor([sessionId, ...bySession.keys()])
+
+    /** @type {Map<string, string[]>} */
+    const children = new Map()
+    for (const [id, info] of lineage) {
+      if (info.origin !== 'subagent' || info.parent === '') continue
+      const list = children.get(info.parent) ?? []
+      list.push(id)
+      children.set(info.parent, list)
+    }
+
+    const own = emptySessionCost()
+    const ownRow = bySession.get(sessionId)
+    if (ownRow !== undefined) addSessionCost(own, ownRow)
+
+    const subagents = { sessions: 0, ...emptySessionCost() }
+    /** @type {Array<any>} */
+    const subagentEntries = []
+    const seen = new Set([sessionId])
+    const queue = [sessionId]
+    while (queue.length > 0) {
+      const current = queue.shift()
+      for (const childId of children.get(current) ?? []) {
+        if (seen.has(childId)) continue
+        seen.add(childId)
+        queue.push(childId)
+        const row = bySession.get(childId)
+        if (row === undefined) continue
+        if (row.requests > 0 || row.costUsd > 0) subagents.sessions += 1
+        addSessionCost(subagents, row)
+        if (row.requests > 0 || row.costUsd > 0) subagentEntries.push({ session: childId, ...row })
+      }
+    }
+
+    const total = emptySessionCost()
+    addSessionCost(total, own)
+    addSessionCost(total, subagents)
+
+    /** @type {Map<number, { turn:number, requests:number, promptTokens:number, completionTokens:number, costUsd:number }>} */
+    const turnMap = new Map()
+    for (const row of messageCosts.values()) {
+      if (row.session !== sessionId || row.turn === null) continue
+      const bucket = turnMap.get(row.turn) ?? {
+        turn: row.turn, requests: 0, promptTokens: 0, completionTokens: 0, costUsd: 0,
+      }
+      bucket.requests += 1
+      bucket.promptTokens += row.promptTokens
+      bucket.completionTokens += row.completionTokens
+      bucket.costUsd += row.costUsd
+      turnMap.set(row.turn, bucket)
+    }
+
+    const finish = (row) => ({
+      requests: row.requests,
+      promptTokens: row.promptTokens,
+      completionTokens: row.completionTokens,
+      costUsd: roundUsageMoney(row.costUsd),
+    })
+    const subagentSessions = []
+    if (subagentEntries.length > 0) {
+      /* DSH keeps each subagent's creation label and name in the parent's catalog.
+         The projection service exposes the whole subtree; a failure only means an id
+         fallback in the popover, never a failed cost answer. */
+      /** @type {Map<string, { label: string, name: string }>} */
+      const labels = new Map()
+      let lineageTimer = null
+      try {
+        const service = (name) => {
+          try {
+            return typeof ctx.get === 'function' ? (ctx.get(name) ?? ctx[name]) : ctx[name]
+          } catch {
+            return undefined
+          }
+        }
+        const runtime = service('subagents')
+        if (runtime !== undefined && runtime !== null && typeof runtime.listDescendants === 'function') {
+          const descendants = await Promise.race([
+            runtime.listDescendants(sessionId),
+            new Promise((resolve) => {
+              lineageTimer = setTimeout(() => resolve(null), 800)
+              lineageTimer.unref?.()
+            }),
+          ])
+          if (Array.isArray(descendants)) {
+            for (const descendant of descendants) {
+              if (descendant === null || typeof descendant !== 'object' || descendant.kind !== 'child') continue
+              labels.set(descendant.id, {
+                label: typeof descendant.label === 'string' ? descendant.label : '',
+                name: typeof descendant.name === 'string' ? descendant.name : '',
+              })
+            }
+          }
+        }
+      } catch {
+        /* No catalog service: the client falls back to a shortened Session id. */
+      } finally {
+        if (lineageTimer !== null) clearTimeout(lineageTimer)
+      }
+      /* Titles are decoration: wait briefly for them, never let a busy Host delay the
+         cost answer. A late title arrives on the next poll. */
+      const titles = new Map()
+      let timer = null
+      try {
+        await Promise.race([
+          Promise.all(subagentEntries.map(async (entry) => {
+            titles.set(entry.session, await sessionTitleOf(entry.session))
+          })),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 500)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer !== null) clearTimeout(timer)
+      }
+      for (const entry of subagentEntries
+        .slice()
+        .sort((left, right) => (effectiveSessionCost(right) - effectiveSessionCost(left))
+          || (right.requests - left.requests)
+          || (right.lastAt - left.lastAt))) {
+        subagentSessions.push({
+          session: entry.session,
+          title: (titles.get(entry.session) ?? '') || (labels.get(entry.session)?.label ?? ''),
+          name: labels.get(entry.session)?.name ?? '',
+          requests: entry.requests,
+          promptTokens: entry.promptTokens,
+          completionTokens: entry.completionTokens,
+          costUsd: roundUsageMoney(effectiveSessionCost(entry)),
+          lastAt: entry.lastAt,
+        })
+      }
+    }
+    return {
+      ok: true,
+      session: sessionId,
+      own: finish(own),
+      subagents: { sessions: subagents.sessions, ...finish(subagents) },
+      subagentSessions,
+      total: finish(total),
+      turns: [...turnMap.values()]
+        .map((row) => ({
+          ...row,
+          costUsd: roundUsageMoney(row.costUsd),
+        }))
+        .sort((left, right) => left.turn - right.turn),
+    }
+  }
+
+  /**
+   * One completed response's detail: its model calls, with the models they used and
+   * the tokens/cost each contributed. Only the direct Session's mapped messages count.
+   *
+   * @param {string} sessionId
+   * @param {number} turn
+   */
+  function turnCostAnswer(sessionId, turn) {
+    /** @type {Array<{ at:number, model:string, promptTokens:number, completionTokens:number, costUsd:number }>} */
+    const calls = []
+    /** @type {Map<string, { model:string, requests:number, promptTokens:number, completionTokens:number, cacheReadTokens:number, cacheWriteTokens:number, reasoningTokens:number, costUsd:number }>} */
+    const models = new Map()
+    let promptTokens = 0
+    let completionTokens = 0
+    let cacheReadTokens = 0
+    let cacheWriteTokens = 0
+    let reasoningTokens = 0
+    let costUsd = 0
+    for (const row of messageCosts.values()) {
+      if (row.session !== sessionId || row.turn !== turn) continue
+      const model = typeof row.model === 'string' ? row.model : ''
+      calls.push({
+        at: row.at,
+        model,
+        promptTokens: row.promptTokens,
+        completionTokens: row.completionTokens,
+        costUsd: row.costUsd,
+        cacheReadTokens: Number.isFinite(row.cacheReadTokens) ? row.cacheReadTokens : 0,
+        cacheWriteTokens: Number.isFinite(row.cacheWriteTokens) ? row.cacheWriteTokens : 0,
+        reasoningTokens: Number.isFinite(row.reasoningTokens) ? row.reasoningTokens : 0,
+        providerName: typeof row.providerName === 'string' ? row.providerName : '',
+        servedTier: typeof row.servedTier === 'string' ? row.servedTier : '',
+        preset: typeof row.preset === 'string' ? row.preset : '',
+      })
+      const bucket = models.get(model) ?? {
+        model, requests: 0, promptTokens: 0, completionTokens: 0,
+        cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, costUsd: 0,
+      }
+      bucket.requests += 1
+      bucket.promptTokens += row.promptTokens
+      bucket.completionTokens += row.completionTokens
+      bucket.cacheReadTokens += Number.isFinite(row.cacheReadTokens) ? row.cacheReadTokens : 0
+      bucket.cacheWriteTokens += Number.isFinite(row.cacheWriteTokens) ? row.cacheWriteTokens : 0
+      bucket.reasoningTokens += Number.isFinite(row.reasoningTokens) ? row.reasoningTokens : 0
+      bucket.costUsd += row.costUsd
+      models.set(model, bucket)
+      promptTokens += row.promptTokens
+      completionTokens += row.completionTokens
+      cacheReadTokens += Number.isFinite(row.cacheReadTokens) ? row.cacheReadTokens : 0
+      cacheWriteTokens += Number.isFinite(row.cacheWriteTokens) ? row.cacheWriteTokens : 0
+      reasoningTokens += Number.isFinite(row.reasoningTokens) ? row.reasoningTokens : 0
+      costUsd += row.costUsd
+    }
+    calls.sort((left, right) => left.at - right.at)
+    return {
+      ok: true,
+      session: sessionId,
+      turn,
+      total: {
+        requests: calls.length,
+        promptTokens,
+        completionTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        reasoningTokens,
+        costUsd: roundUsageMoney(costUsd),
+      },
+      models: [...models.values()]
+        .map((row) => ({
+          ...row,
+          costUsd: roundUsageMoney(row.costUsd),
+        }))
+        .sort((left, right) => (right.costUsd - left.costUsd)
+          || (right.requests - left.requests)
+          || (left.model < right.model ? -1 : left.model > right.model ? 1 : 0)),
+      calls: calls.map((row) => ({
+        ...row,
+        costUsd: roundUsageMoney(row.costUsd),
+      })),
+    }
+  }
+
+  /**
+   * Pending relay results and assistant messages waiting for their counterpart. A
+   * message is matched only when the exact reported token usage agrees and the finish
+   * times are close, so a title-generation call or a non-relay provider cannot attach
+   * its number to the wrong message.
+   */
+  const MESSAGE_MATCH_WINDOW_MS = 120000
+  /** @type {Map<string, Array<any>>} */
+  const pendingRelayRecords = new Map()
+  /** @type {Map<string, Array<any>>} */
+  const pendingAssistantMessages = new Map()
+
+  /** @param {unknown} usage */
+  function tokenUsageParts(usage) {
+    if (usage === null || usage === undefined || typeof usage !== 'object') return null
+    const u = /** @type {Record<string, any>} */ (usage)
+    if (!Number.isFinite(u.inputTokens) || !Number.isFinite(u.outputTokens)) return null
+    const cacheRead = Number.isFinite(u.cacheReadTokens) ? u.cacheReadTokens : 0
+    const cacheWrite = Number.isFinite(u.cacheWriteTokens) ? u.cacheWriteTokens : 0
+    const total = Number.isFinite(u.totalTokens) ? u.totalTokens : u.inputTokens + cacheRead + cacheWrite + u.outputTokens
+    return { output: u.outputTokens, cacheRead, cacheWrite, total }
+  }
+
+  /** @param {any} record @param {unknown} usage */
+  function relayMatchesUsage(record, usage) {
+    const parts = tokenUsageParts(usage)
+    if (parts === null) return false
+    if (!Number.isFinite(record.promptTokens) || !Number.isFinite(record.completionTokens)) return false
+    if (record.completionTokens !== parts.output) return false
+    if (record.promptTokens + record.completionTokens !== parts.total) return false
+    const cacheRead = Number.isFinite(record.cacheReadTokens) ? record.cacheReadTokens : 0
+    const cacheWrite = Number.isFinite(record.cacheWriteTokens) ? record.cacheWriteTokens : 0
+    return cacheRead === parts.cacheRead && cacheWrite === parts.cacheWrite
+  }
+
+  /** @param {Map<string, Array<any>>} map @param {string} sessionId @param {number} cutoff */
+  function prunePending(map, sessionId, cutoff) {
+    const list = map.get(sessionId)
+    if (list === undefined) return
+    const kept = list.filter((item) => (item.finishAt ?? item.time ?? 0) >= cutoff)
+    if (kept.length === 0) map.delete(sessionId)
+    else map.set(sessionId, kept)
+  }
+
+  /** @param {any} row */
+  function rememberMessageCost(row) {
+    if (messageCosts.has(row.id)) return
+    messageCosts.set(row.id, row)
+    while (messageCosts.size > MESSAGE_COST_LIMIT) {
+      const oldest = [...messageCosts.values()].sort((left, right) => left.at - right.at)[0]
+      if (oldest === undefined) break
+      messageCosts.delete(oldest.id)
+    }
+    scheduleMessageCostWrite()
+  }
+
+  /** Pair pending relay results with pending assistant messages for one Session. */
+  function matchSessionMessages(sessionId) {
+    const records = pendingRelayRecords.get(sessionId)
+    const messages = pendingAssistantMessages.get(sessionId)
+    if (records === undefined || records.length === 0 || messages === undefined || messages.length === 0) return
+    const usedRecords = new Set()
+    const usedMessages = new Set()
+    for (const message of messages) {
+      let bestIndex = -1
+      let bestDelta = Infinity
+      for (let index = 0; index < records.length; index += 1) {
+        if (usedRecords.has(index)) continue
+        const record = records[index]
+        if (!relayMatchesUsage(record, message.usage)) continue
+        const delta = Math.abs(message.time - record.finishAt)
+        if (delta > MESSAGE_MATCH_WINDOW_MS || delta >= bestDelta) continue
+        bestDelta = delta
+        bestIndex = index
+      }
+      if (bestIndex < 0) continue
+      const record = records[bestIndex]
+      usedRecords.add(bestIndex)
+      usedMessages.add(message)
+      rememberMessageCost({
+        id: message.messageId,
+        session: sessionId,
+        turn: message.turn,
+        costUsd: record.costUsd,
+        at: record.at,
+        model: record.model,
+        promptTokens: record.promptTokens,
+        completionTokens: record.completionTokens,
+        cacheReadTokens: record.cacheReadTokens ?? 0,
+        cacheWriteTokens: record.cacheWriteTokens ?? 0,
+        reasoningTokens: record.reasoningTokens ?? 0,
+        providerName: record.providerName ?? '',
+        servedTier: record.servedTier ?? '',
+        preset: record.preset ?? '',
+        genId: record.genId ?? '',
+      })
+    }
+    if (usedRecords.size > 0) {
+      const remaining = records.filter((_, index) => !usedRecords.has(index))
+      if (remaining.length === 0) pendingRelayRecords.delete(sessionId)
+      else pendingRelayRecords.set(sessionId, remaining)
+    }
+    if (usedMessages.size > 0) {
+      const remaining = messages.filter((message) => !usedMessages.has(message))
+      if (remaining.length === 0) pendingAssistantMessages.delete(sessionId)
+      else pendingAssistantMessages.set(sessionId, remaining)
+    }
+  }
+
+  /**
+   * Remember one relayed call that carries a billed amount. Only successful calls with
+   * reported token usage can be a finalized assistant message.
+   * @param {any} entry
+   */
+  function rememberRelayCall(entry) {
+    if (typeof entry.sessionId !== 'string' || entry.sessionId === '') return
+    if (typeof entry.costUsd !== 'number' || !Number.isFinite(entry.costUsd)) return
+    if (!(entry.status >= 200 && entry.status < 300)) return
+    if (!Number.isFinite(entry.promptTokens) || !Number.isFinite(entry.completionTokens)) return
+    const sessionId = entry.sessionId
+    const inference = Number.isFinite(entry.inferenceCostUsd) && entry.inferenceCostUsd > 0 ? entry.inferenceCostUsd : 0
+    const record = {
+      at: entry.at,
+      finishAt: entry.at + (Number.isFinite(entry.ms) ? entry.ms : 0),
+      promptTokens: entry.promptTokens,
+      completionTokens: entry.completionTokens,
+      cacheReadTokens: entry.cacheReadTokens,
+      cacheWriteTokens: entry.cacheWriteTokens,
+      /* A RouterPlus Pass call is billed as 0 but reports its inference value. Use that
+         value for the per-response line so it matches the Session header rather than
+         showing every pass response as free. */
+      costUsd: entry.costUsd > 0 ? entry.costUsd : inference,
+      model: typeof entry.servedModel === 'string' && entry.servedModel !== '' ? entry.servedModel : (entry.model ?? ''),
+      cacheReadTokens: Number.isFinite(entry.cacheReadTokens) ? entry.cacheReadTokens : 0,
+      cacheWriteTokens: Number.isFinite(entry.cacheWriteTokens) ? entry.cacheWriteTokens : 0,
+      reasoningTokens: Number.isFinite(entry.reasoningTokens) ? entry.reasoningTokens : 0,
+      providerName: typeof entry.providerName === 'string' ? entry.providerName : '',
+      servedTier: typeof entry.servedTier === 'string' ? entry.servedTier : '',
+      preset: typeof entry.preset === 'string' ? entry.preset : '',
+      genId: typeof entry.genId === 'string' ? entry.genId : '',
+    }
+    prunePending(pendingRelayRecords, sessionId, Date.now() - MESSAGE_MATCH_WINDOW_MS * 2)
+    const list = pendingRelayRecords.get(sessionId) ?? []
+    list.push(record)
+    pendingRelayRecords.set(sessionId, list)
+    matchSessionMessages(sessionId)
+  }
+
+  /**
+   * Observe a finalized assistant message from the Session event stream.
+   * @param {any} session
+   * @param {any} event
+   */
+  function observeSessionEvent(session, event) {
+    if (event === null || event === undefined || event.type !== 'assistant/message') return
+    const sessionId = typeof session?.id === 'string' ? session.id : ''
+    if (sessionId === '') return
+    const messageId = typeof event.data?.message?.id === 'string' ? event.data.message.id : ''
+    if (messageId === '' || event.data?.usage === undefined) return
+    const time = Number.isFinite(event.time) ? event.time : Date.now()
+    const message = {
+      messageId,
+      turn: Number.isInteger(event.data?.turn) && event.data.turn >= 0 ? event.data.turn : null,
+      usage: event.data.usage,
+      time,
+    }
+    if (!Number.isFinite(time)) return
+    prunePending(pendingAssistantMessages, sessionId, Date.now() - MESSAGE_MATCH_WINDOW_MS * 2)
+    const list = pendingAssistantMessages.get(sessionId) ?? []
+    list.push(message)
+    pendingAssistantMessages.set(sessionId, list)
+    matchSessionMessages(sessionId)
   }
 
   /**
@@ -3283,6 +3944,35 @@ export function apply(ctx, rawConfig) {
       })
     }),
 
+    // One Session's own bill, its subagent descendants, and the turn totals its
+    // finalized assistant messages carry. The conversation header polls this while a
+    // Session is open; it is a read-only telemetry route, never a write.
+    [`${CONTROL_PREFIX}/session-usage`]: controlRoute(async (req, res) => {
+      if (!requireMethod(req, res, 'GET')) return
+      const query = new URL(req.url ?? '/', 'http://relay.invalid').searchParams
+      const session = (query.get('session') ?? '').trim()
+      if (session === '' || session.length > 512) {
+        sendJson(res, 400, { error: { message: 'session is required: the Session whose cost is being read' } })
+        return
+      }
+      sendJson(res, 200, await sessionCostAnswer(session))
+    }),
+
+    // One completed response's cost detail: its model calls, models they used, token
+    // split and billed amounts. Opened from the response cost line on demand.
+    [`${CONTROL_PREFIX}/turn-cost`]: controlRoute((req, res) => {
+      if (!requireMethod(req, res, 'GET')) return
+      const query = new URL(req.url ?? '/', 'http://relay.invalid').searchParams
+      const session = (query.get('session') ?? '').trim()
+      const turnText = (query.get('turn') ?? '').trim()
+      const turn = /^\d+$/.test(turnText) ? Number(turnText) : NaN
+      if (session === '' || session.length > 512 || !Number.isSafeInteger(turn) || turn < 0) {
+        sendJson(res, 400, { error: { message: 'session and a non-negative integer turn are required' } })
+        return
+      }
+      sendJson(res, 200, turnCostAnswer(session, turn))
+    }),
+
     [`${CONTROL_PREFIX}/targets`]: controlRoute(async (req, res) => {
       if (!requireMethod(req, res, 'GET')) return
       // The custom table is reported even without an editor: it is our own config,
@@ -4357,6 +5047,11 @@ export function apply(ctx, rawConfig) {
     onRecord: (entry) => {
       metrics.record(entry)
       scheduleUsageWrite()
+      try {
+        rememberRelayCall(entry)
+      } catch {
+        /* A message attribution miss must never fail a relayed response. */
+      }
     },
     /* The caller's key, spent on one listing read for the model it just used. This is the
        only moment the speed fields are populated: the same GET answered without a key
@@ -4494,6 +5189,15 @@ export function apply(ctx, rawConfig) {
             /* A context note must never fail agent creation. */
           }
         }),
+        /* Durable finalized assistant messages carry the id the chat footer uses.
+           The relay has already reported the billed token usage for this Session. */
+        ctx.on('session/event', (session, event) => {
+          try {
+            observeSessionEvent(session, event)
+          } catch {
+            /* Cost decoration must never disturb the Session event stream. */
+          }
+        }, { global: true }),
       )
     }
 

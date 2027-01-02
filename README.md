@@ -157,6 +157,22 @@ today's number; token counters and the last-50-requests ring are process-local a
 a `0` is a genuinely free call. BYOK keeps two separate bills: `costUsd` is OpenRouter's charge,
 `upstreamCostUsd` is your provider's own.
 
+The **Session header** shows the combined cost beside the mode badge (`<title> <mode> <cost>`). A base Session's amount includes
+its own bill plus every descendant subagent Session; hover the amount for the own/subagent split.
+A subagent Session shows its own subtree. Forks, side chats and rewinds keep their own bills.
+Click the amount for the full breakdown: total, own and subagent request/token counts, every billed
+subagent Session with its own cost, catalog title and name. RouterPlus Pass calls report `cost_usd: 0`; the relay keeps the
+generation audit's `inference_cost_usd` on the Session and response costs so a Pass Session shows
+its inference value instead of `$0.00`. Tokens are input plus output.
+Each completed response also gets a quiet **response cost** line above its action row. It sums the
+billed relay calls behind that turn, including intermediate tool-call steps. Message costs are
+matched to finalized assistant messages by exact reported token usage and finish time, so a
+different provider or a title-generation call cannot be attributed by mistake. The matched pairs
+are kept beside the usage snapshot in `message-costs.json` (newest 2,000 messages).
+Click the response cost line for that turn's details: model calls, input/output tokens, cache
+read/write and reasoning tokens, and per-model and per-call costs with provider, tier and clock
+time when the relay recorded them.
+
 Read [`docs/USAGE.md`](docs/USAGE.md) for the field-by-field contract, the window and persistence
 rules, and what a reload keeps.
 
@@ -690,6 +706,8 @@ fallback for a composition with no web GUI; the browser half never uses it.
 | --- | --- |
 | `GET /__openrouter-plus/health` | liveness |
 | `GET /__openrouter-plus/status` | address, `bound`/`port`, upstream, mounts, `usageWidget`, `userTracking` (`{ enabled, id }`), and `metrics` (cost in USD, day buckets, model/tier rollups, recent requests) |
+| `GET /__openrouter-plus/session-usage?session=<id>` | one Session's cost rollup: `own`, `subagents` (`sessions` count plus requests/tokens/cost), `subagentSessions` (each billed subagent Session with its cost and counts), `total`, and `turns` (the finalized messages mapped to each turn) |
+| `GET /__openrouter-plus/turn-cost?session=<id>&turn=<n>` | one completed response's detail: `total`, `models` (requests, tokens, cache/reasoning tokens, cost) and `calls` (model, provider, tier, time, tokens, cost) |
 | `GET /__openrouter-plus/targets` | source routes, routes on this relay, the `targets` table, and the preset table (`{ default, presets }`) |
 | `GET /__openrouter-plus/tier?session=<id>` | what that Session would apply now: `preset`, `wire`, `chosen`, `default`, `presets` |
 | `POST /__openrouter-plus/tier` | `{ session, preset }` — choose this Session's preset; `preset: null` hands it back to the profile default. **Memory only, never a config write** |

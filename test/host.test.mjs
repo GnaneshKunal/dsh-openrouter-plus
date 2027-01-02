@@ -3953,3 +3953,357 @@ test('a relay-backed row with a missing target never spends its key on the globa
   assert.match(answer.catalogError, /401/)
   assert.equal(seenAuthorization, undefined, 'no credential is sent without a registered target')
 })
+
+test('session usage sums the base session and every subagent below it', async (t) => {
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  const costs = {
+    'm/parent': { prompt: 100, completion: 20, cost: 0.3 },
+    'm/child': { prompt: 200, completion: 40, cost: 0.05 },
+    'm/grand': { prompt: 300, completion: 60, cost: 0.02 },
+    'm/fork': { prompt: 400, completion: 80, cost: 0.07 },
+    'm/empty': { prompt: 500, completion: 100, cost: 0.03 },
+    'm/other': { prompt: 600, completion: 120, cost: 0.11 },
+  }
+  const upstream = http.createServer(async (req, res) => {
+    const raw = await readRequestBody(req)
+    const body = JSON.parse(raw.toString('utf8'))
+    const entry = costs[body.model] ?? { prompt: 1, completion: 1, cost: 0 }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      id: 'gen-' + body.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: entry.prompt,
+        completion_tokens: entry.completion,
+        total_tokens: entry.prompt + entry.completion,
+        cost: entry.cost,
+      },
+    }))
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => {
+      upstream.closeAllConnections?.()
+      upstream.close(() => resolve(undefined))
+    })
+  })
+
+  const { origin, ctx } = await bootEditorPlugin(t, {
+    port,
+    config: { targets: { up: { upstream: `http://127.0.0.1:${upstreamPort}/v1`, tier: null } } },
+  })
+  const headers = {
+    parent: { id: 'parent' },
+    child: { id: 'child', parentSession: 'parent', origin: 'subagent' },
+    grandchild: { id: 'grandchild', parentSession: 'child', origin: 'subagent' },
+    fork: { id: 'fork', parentSession: 'parent' },
+    empty: { id: 'empty' },
+    emptyChild: { id: 'emptyChild', parentSession: 'empty', origin: 'subagent' },
+    other: { id: 'other' },
+  }
+  const realGet = ctx.get
+  ctx.get = (name) => {
+    if (name === 'sessionQuery') {
+      return { listSessions: async () => Object.values(headers).map((header) => ({ header })) }
+    }
+    if (name === 'sessions') {
+      return {
+        get: (id) => (headers[id] === undefined ? undefined : { header: headers[id] }),
+        list: () => [],
+      }
+    }
+    if (name === 'subagents') {
+      return {
+        listDescendants: async () => [
+          { kind: 'child', id: 'child', label: 'Explore files', name: 'explorer' },
+          { kind: 'child', id: 'grandchild', label: 'Grand review', name: 'grand-reviewer' },
+          { kind: 'child', id: 'emptyChild', label: 'Empty scout', name: 'empty-scout' },
+          { kind: 'diagnostic', id: 'broken' },
+        ],
+      }
+    }
+    return realGet(name)
+  }
+
+  const send = async (session, model) => {
+    const response = await fetch(`${origin}/t/up/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': session },
+      body: JSON.stringify({ model, messages: [] }),
+    })
+    assert.equal(response.status, 200)
+    await response.text()
+  }
+  await send('parent', 'm/parent')
+  await send('child', 'm/child')
+  await send('grandchild', 'm/grand')
+  await send('fork', 'm/fork')
+  await send('emptyChild', 'm/empty')
+  await send('other', 'm/other')
+
+  const usageUrl = `${origin}/__openrouter-plus/session-usage`
+  await waitFor(async () => {
+    const answer = await (await fetch(`${usageUrl}?session=parent`)).json()
+    return answer.total?.requests === 3
+  })
+
+  const parent = await (await fetch(`${usageUrl}?session=parent`)).json()
+  assert.deepEqual(parent.own, { requests: 1, promptTokens: 100, completionTokens: 20, costUsd: 0.3 })
+  assert.deepEqual(parent.subagents, { sessions: 2, requests: 2, promptTokens: 500, completionTokens: 100, costUsd: 0.07 })
+  assert.deepEqual(parent.total, { requests: 3, promptTokens: 600, completionTokens: 120, costUsd: 0.37 })
+  assert.deepEqual(
+    parent.subagentSessions.map((row) => [row.session, row.costUsd, row.requests, row.promptTokens, row.completionTokens, row.title, row.name]),
+    [
+      ['child', 0.05, 1, 200, 40, 'Explore files', 'explorer'],
+      ['grandchild', 0.02, 1, 300, 60, 'Grand review', 'grand-reviewer'],
+    ],
+    'billed subagent sessions carry their catalog title and name, most expensive first',
+  )
+
+  const child = await (await fetch(`${usageUrl}?session=child`)).json()
+  assert.deepEqual(child.own, { requests: 1, promptTokens: 200, completionTokens: 40, costUsd: 0.05 })
+  assert.deepEqual(child.subagents, { sessions: 1, requests: 1, promptTokens: 300, completionTokens: 60, costUsd: 0.02 })
+  assert.deepEqual(child.total, { requests: 2, promptTokens: 500, completionTokens: 100, costUsd: 0.07 })
+
+  const grandchild = await (await fetch(`${usageUrl}?session=grandchild`)).json()
+  assert.deepEqual(grandchild.own, { requests: 1, promptTokens: 300, completionTokens: 60, costUsd: 0.02 })
+  assert.deepEqual(grandchild.subagents, { sessions: 0, requests: 0, promptTokens: 0, completionTokens: 0, costUsd: 0 })
+
+  const fork = await (await fetch(`${usageUrl}?session=fork`)).json()
+  assert.deepEqual(fork.total, { requests: 1, promptTokens: 400, completionTokens: 80, costUsd: 0.07 })
+  assert.equal(parent.total.costUsd, 0.37, 'an ordinary fork with a parent id is not rolled into the parent')
+
+  const empty = await (await fetch(`${usageUrl}?session=empty`)).json()
+  assert.deepEqual(empty.own, { requests: 0, promptTokens: 0, completionTokens: 0, costUsd: 0 })
+  assert.deepEqual(empty.total, { requests: 1, promptTokens: 500, completionTokens: 100, costUsd: 0.03 })
+
+  const unknown = await (await fetch(`${usageUrl}?session=never-seen`)).json()
+  assert.equal(unknown.ok, true)
+  assert.equal(unknown.total.requests, 0)
+  assert.deepEqual(unknown.turns, [])
+
+  assert.equal((await fetch(`${usageUrl}`)).status, 400)
+  assert.equal((await fetch(`${usageUrl}?session=parent`, {
+    method: 'POST',
+    headers: { 'x-oorp-client': 'web' },
+  })).status, 405)
+})
+
+test('assistant message ids receive the billed call cost and turn totals add steps', async (t) => {
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  const usageByModel = {
+    'm/step': { prompt: 150, completion: 30, cached: 50, cost: 0.0004 },
+    'm/tool': { prompt: 200, completion: 40, cached: 0, cost: 0.001 },
+    'm/early': { prompt: 10, completion: 5, cached: 0, cost: 0.0007 },
+  }
+  const upstream = http.createServer(async (req, res) => {
+    const body = JSON.parse((await readRequestBody(req)).toString('utf8'))
+    const entry = usageByModel[body.model] ?? { prompt: 1, completion: 1, cached: 0, cost: 0 }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      id: 'gen-' + body.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: entry.prompt,
+        completion_tokens: entry.completion,
+        total_tokens: entry.prompt + entry.completion,
+        prompt_tokens_details: { cached_tokens: entry.cached },
+        cost: entry.cost,
+      },
+    }))
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => {
+      upstream.closeAllConnections?.()
+      upstream.close(() => resolve(undefined))
+    })
+  })
+
+  const { origin, ctx, listeners } = await bootEditorPlugin(t, {
+    port,
+    config: { targets: { up: { upstream: `http://127.0.0.1:${upstreamPort}/v1`, tier: null } } },
+  })
+  const handler = (listeners.get('session/event') ?? [])[0]
+  assert.equal(typeof handler, 'function', 'the Host subscribes to session events')
+  const statusUrl = `${origin}/__openrouter-plus/status`
+  const usageUrl = `${origin}/__openrouter-plus/session-usage?session=sess-msg`
+
+  const send = async (model) => {
+    const response = await fetch(`${origin}/t/up/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': 'sess-msg' },
+      body: JSON.stringify({ model, messages: [] }),
+    })
+    assert.equal(response.status, 200)
+    await response.text()
+    await waitFor(async () => (await (await fetch(statusUrl)).json()).metrics.recent.some((row) => row.sessionId === 'sess-msg' && row.model === model))
+  }
+  const assistantMessage = (messageId, turn, step, usage) => handler(
+    { id: 'sess-msg' },
+    { type: 'assistant/message', time: Date.now(), data: { turn, step, message: { id: messageId }, usage } },
+  )
+
+  await send('m/step')
+  assistantMessage('msg-1', 1, 1, { inputTokens: 100, cacheReadTokens: 50, outputTokens: 30, totalTokens: 180 })
+  await waitFor(async () => (await (await fetch(usageUrl)).json()).turns.length === 1)
+  let answer = await (await fetch(usageUrl)).json()
+  assert.deepEqual(answer.turns, [
+    { turn: 1, requests: 1, promptTokens: 150, completionTokens: 30, costUsd: 0.0004 },
+  ])
+
+  await send('m/tool')
+  assistantMessage('msg-2', 1, 2, { inputTokens: 200, outputTokens: 40, totalTokens: 240 })
+  await waitFor(async () => (await (await fetch(usageUrl)).json()).turns[0]?.requests === 2)
+  answer = await (await fetch(usageUrl)).json()
+  assert.deepEqual(answer.turns, [
+    { turn: 1, requests: 2, promptTokens: 350, completionTokens: 70, costUsd: 0.0014 },
+  ], 'two model steps in one response add to that turn')
+
+  assistantMessage('msg-unmatched', 2, 1, { inputTokens: 1, outputTokens: 999, totalTokens: 1000 })
+  answer = await (await fetch(usageUrl)).json()
+  assert.equal(answer.turns.some((row) => row.turn === 2), false, 'different token usage never attaches a bill')
+
+  /* A message event may be delivered before the relay records the completed call. */
+  assistantMessage('msg-early', 5, 1, { inputTokens: 10, outputTokens: 5, totalTokens: 15 })
+  await send('m/early')
+  await waitFor(async () => (await (await fetch(usageUrl)).json()).turns.some((row) => row.turn === 5))
+  answer = await (await fetch(usageUrl)).json()
+  assert.deepEqual(answer.turns.find((row) => row.turn === 5), {
+    turn: 5, requests: 1, promptTokens: 10, completionTokens: 5, costUsd: 0.0007,
+  })
+
+  const ledgerPath = join(process.env.DSH_HOME, 'storages', 'dsh-openrouter-plus', 'message-costs.json')
+  await waitFor(async () => {
+    try {
+      const { readMessageCostStoreSync } = await import('../lib/message-costs.js')
+      const ledger = readMessageCostStoreSync(ledgerPath)
+      return ledger !== null && ledger.messages.some((row) => row.id === 'msg-1')
+    } catch {
+      return false
+    }
+  })
+  const { readMessageCostStoreSync } = await import('../lib/message-costs.js')
+  const ledger = readMessageCostStoreSync(ledgerPath)
+  const first = ledger.messages.find((row) => row.id === 'msg-1')
+  assert.equal(first.session, 'sess-msg')
+  assert.equal(first.turn, 1)
+  assert.equal(first.costUsd, 0.0004)
+  assert.equal(first.cacheReadTokens, 50, 'the ledger keeps cache read tokens for call detail')
+
+  const turnUrl = `${origin}/__openrouter-plus/turn-cost`
+  const detail = await (await fetch(`${turnUrl}?session=sess-msg&turn=1`)).json()
+  assert.equal(detail.ok, true)
+  assert.equal(detail.turn, 1)
+  assert.deepEqual(detail.total, {
+    requests: 2, promptTokens: 350, completionTokens: 70,
+    cacheReadTokens: 50, cacheWriteTokens: 0, reasoningTokens: 0, costUsd: 0.0014,
+  })
+  assert.deepEqual(detail.models.map((row) => [row.model, row.requests, row.promptTokens, row.completionTokens, row.cacheReadTokens, row.costUsd]), [
+    ['m/tool', 1, 200, 40, 0, 0.001],
+    ['m/step', 1, 150, 30, 50, 0.0004],
+  ], 'models are listed most expensive first')
+  assert.equal(detail.calls.length, 2)
+  assert.deepEqual(detail.calls.map((row) => row.model), ['m/step', 'm/tool'], 'calls keep chronological order')
+  assert.equal(detail.calls[0].cacheReadTokens, 50)
+  assert.equal(typeof detail.calls[0].at, 'number')
+  const noTurn = await (await fetch(`${turnUrl}?session=sess-msg&turn=99`)).json()
+  assert.equal(noTurn.total.requests, 0)
+  assert.deepEqual(noTurn.models, [])
+  assert.deepEqual(noTurn.calls, [])
+  assert.equal((await fetch(`${turnUrl}?session=sess-msg&turn=-1`)).status, 400)
+  assert.equal((await fetch(`${turnUrl}?session=sess-msg&turn=x`)).status, 400)
+  assert.equal((await fetch(`${turnUrl}?session=sess-msg`)).status, 400)
+  assert.equal((await fetch(`${turnUrl}?session=sess-msg&turn=1`, {
+    method: 'POST', headers: { 'x-oorp-client': 'web' },
+  })).status, 405)
+})
+
+test('a RouterPlus Pass call shows its inference cost in session usage', async (t) => {
+  const port = await freePort()
+  const upstreamPort = await freePort()
+  const upstream = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      await readRequestBody(req)
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'x-request-id': 'req-pass',
+        'x-tm-provider': 'anthropic',
+        'x-tm-attempts': '1',
+      })
+      res.end(JSON.stringify({
+        id: 'chatcmpl-pass',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0 },
+      }))
+      return
+    }
+    if (req.method === 'GET' && req.url === '/v1/generation?id=req-pass') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        request_id: 'req-pass',
+        attempts: [{
+          attempt: 1, deployment: 'anthropic', model: 'm', outcome: 'completed',
+          cost_usd: 0, billing_source: 'house', inference_cost_usd: 0.0042,
+          tokens: { input: 10, cached: 0, cache_write: 0, output: 5, reasoning: 0 },
+        }],
+      }))
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => {
+      upstream.closeAllConnections?.()
+      upstream.close(() => resolve(undefined))
+    })
+  })
+
+  const { origin } = await bootEditorPlugin(t, {
+    port,
+    config: {
+      targets: {
+        rp: { upstream: `http://127.0.0.1:${upstreamPort}/v1`, tier: null, provider: 'routerplus' },
+      },
+    },
+    providers: {
+      routerplus: {
+        displayName: 'RouterPlus',
+        api: 'openai-completions',
+        apiKeyEnv: 'ROUTERPLUS_KEY',
+        baseURL: `http://127.0.0.1:${port}/t/rp/v1`,
+        models: [{ id: 'm', name: 'M' }],
+      },
+    },
+  })
+
+  const response = await fetch(`${origin}/t/rp/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer test-key', 'x-session-id': 'sess-pass' },
+    body: JSON.stringify({ model: 'm', messages: [] }),
+  })
+  assert.equal(response.status, 200)
+  await response.text()
+
+  let row
+  await waitFor(async () => {
+    const status = await (await fetch(`${origin}/__openrouter-plus/status`)).json()
+    row = status.metrics.recent.find((entry) => entry.sessionId === 'sess-pass')
+    return row !== undefined && row.inferenceCostUsd === 0.0042
+  })
+  assert.equal(row.costUsd, 0, 'RouterPlus Pass charges nothing')
+  assert.equal(row.billingSource, 'house')
+  assert.equal(row.inferenceCostUsd, 0.0042)
+
+  let answer
+  await waitFor(async () => {
+    answer = await (await fetch(`${origin}/__openrouter-plus/session-usage?session=sess-pass`)).json()
+    return answer.own.costUsd === 0.0042
+  })
+  assert.equal(answer.own.costUsd, 0.0042, 'the Session total shows the inference value instead of $0.00')
+  assert.equal(answer.total.costUsd, 0.0042)
+})
