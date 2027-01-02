@@ -408,3 +408,37 @@ test('provider kind and RouterPlus audit fields stay on recent rows and split to
   assert.equal(snapshot.byProvider.openrouter.costUsd, 0.1)
   assert.equal(snapshot.recent.find((entry) => entry.model === 'deepseek/deepseek-v4.1-flash-1017').provider, 'openrouter')
 })
+
+test('RouterPlus Pass inference cost stays on the session rollup and survives hydrate', () => {
+  const now = Date.now()
+  const metrics = createMetrics()
+  metrics.record({
+    at: now, provider: 'routerplus', model: 'm', sessionId: 'pass', promptTokens: 10, completionTokens: 5,
+    costUsd: 0, inferenceCostUsd: 0.0042, billingSource: 'house',
+  })
+  metrics.record({
+    at: now, provider: 'routerplus', model: 'm', sessionId: 'pass', promptTokens: 1, completionTokens: 1,
+    costUsd: 0.001, inferenceCostUsd: 0.001, billingSource: 'house',
+  })
+  metrics.record({ at: now, provider: 'openrouter', model: 'm', sessionId: 'other', costUsd: 0.5, inferenceCostUsd: 0.5 })
+
+  const snapshot = metrics.snapshot()
+  const pass = snapshot.bySession.find((row) => row.session === 'pass')
+  assert.equal(pass.costUsd, 0.001, 'charged subtotal stays the provider bill')
+  assert.equal(pass.inferenceCostUsd, 0.0042, 'only zero-cost calls move inference cost; a charged call is not double counted')
+  assert.equal(snapshot.bySession.find((row) => row.session === 'other').inferenceCostUsd, 0)
+  assert.equal(snapshot.costUsd, 0.501, 'global billed total is unchanged')
+
+  const roundTrip = createMetrics()
+  roundTrip.hydrate(metrics.exportState())
+  assert.equal(roundTrip.snapshot().bySession.find((row) => row.session === 'pass').inferenceCostUsd, 0.0042)
+
+  const legacy = createMetrics()
+  legacy.hydrate({
+    version: 2,
+    days: [],
+    sessions: [{ session: 'pass', requests: 1, promptTokens: 10, completionTokens: 5, costUsd: 0, lastAt: now }],
+    recent: [{ sessionId: 'pass', costUsd: 0, inferenceCostUsd: 0.0042, provider: 'routerplus' }],
+  })
+  assert.equal(legacy.snapshot().bySession[0].inferenceCostUsd, 0.0042, 'an older snapshot is seeded from its persisted recent inference values')
+})

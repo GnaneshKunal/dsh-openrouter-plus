@@ -61,6 +61,8 @@ window.__ModuleLoader__.load({
      * whole freshness budget: money only moves while a request is relayed.
      */
     const USAGE_POLL_INTERVAL_MS = 5000;
+    /** The header and response lines share one feed per Session; it follows cost sooner. */
+    const SESSION_COST_POLL_INTERVAL_MS = 3000;
     /** The Host retains 50; the details dialog lists everything it sends. */
     const USAGE_RECENT_LIMIT = 50;
     /**
@@ -1065,6 +1067,48 @@ window.__ModuleLoader__.load({
         'A collapsible card at the sidebar foot shows today\'s spend and the models that used it. Turning it on reloads the relay.',
       'usage.toggleFailed': 'Could not change the sidebar card: {message}',
 
+      /* Session header and per-response cost. A base Session shows its own bill plus
+         every subagent Session below it; a subagent shows its own subtree. */
+      'sessionCost.label': 'Cost',
+      'sessionCost.text': 'Cost {amount}',
+      'sessionCost.title': 'Session cost {total}',
+      'sessionCost.titleWithSubagents':
+        'Session cost {total}: {own} this session + {subagents} across {count} subagent {sessions}',
+      'sessionCost.subagentOne': 'session',
+      'sessionCost.subagentMany': 'sessions',
+      'turnCost.label': 'Response cost',
+      'turnCost.text': 'Response cost {amount}',
+      'turnCost.title': 'Relay-billed cost for this response across {count} model {calls}',
+      'turnCost.callOne': 'call',
+      'turnCost.callMany': 'calls',
+      'turnCost.detailOpenAria': 'Show cost details for this response',
+      'turnCost.detailTitle': 'Response cost details',
+      'turnCost.detailTotal': 'Total',
+      'turnCost.detailRequests': '{count} model {calls}',
+      'turnCost.detailTokens': 'Input {input} · Output {output}',
+      'turnCost.detailCache': 'Cache read {cacheRead} · Cache write {cacheWrite}',
+      'turnCost.detailReasoning': 'Reasoning {reasoning}',
+      'turnCost.detailModelsTitle': 'Models used',
+      'turnCost.detailModelsEmpty': 'No model calls are mapped to this response.',
+      'turnCost.detailCallsTitle': 'Model calls ({count})',
+      'turnCost.detailCall': 'Call {index}',
+      'turnCost.detailCallMeta': 'Input {input} · Output {output}',
+      'turnCost.detailCallCache': 'Cache read {cacheRead} · Cache write {cacheWrite}',
+      'turnCost.detailLoading': 'Loading response cost details…',
+      'turnCost.detailError': 'Could not load response cost details.',
+      'turnCost.detailClose': 'Close',
+      'sessionCost.detailOpenAria': 'Show cost breakdown for this session',
+      'sessionCost.detailTitle': 'Session cost details',
+      'sessionCost.detailTotal': 'Total',
+      'sessionCost.detailOwn': 'This session',
+      'sessionCost.detailSubagents': 'Subagents ({count})',
+      'sessionCost.detailSubagentTitle': 'Subagent sessions',
+      'sessionCost.detailSubagentFallback': 'Subagent {id}',
+      'sessionCost.detailSubagentsEmpty': 'No billed subagent sessions yet.',
+      'sessionCost.detailRowMeta': '{requests} requests · {tokens} tokens',
+      'sessionCost.detailNote': 'Billed cost reported by the provider. RouterPlus Pass calls show their inference cost. Tokens are input plus output.',
+      'sessionCost.detailClose': 'Close',
+
       /* The optional OpenRouter `user` field. Some endpoints carry a data policy that
          requires a user identity; without one, every request shares the account-level
          identity upstream, so one blocked end user can block the account. Off by default:
@@ -1454,6 +1498,45 @@ window.__ModuleLoader__.load({
       'usage.toggleHint': '侧边栏底部会显示可折叠的费用卡片，包含今日花费与使用的模型。开启会重新加载中继。',
       'usage.toggleFailed': '无法修改侧边栏卡片：{message}',
 
+      'sessionCost.label': '费用',
+      'sessionCost.text': '费用 {amount}',
+      'sessionCost.title': '会话费用 {total}',
+      'sessionCost.titleWithSubagents': '会话费用 {total}：本会话 {own} + {count} 个子代理会话合计 {subagents}',
+      'sessionCost.subagentOne': '个',
+      'sessionCost.subagentMany': '个',
+      'turnCost.label': '本轮费用',
+      'turnCost.text': '本轮费用 {amount}',
+      'turnCost.title': '本轮回复经中继计费的费用，共 {count} 次模型调用',
+      'turnCost.callOne': '次',
+      'turnCost.callMany': '次',
+      'turnCost.detailOpenAria': '显示本轮回复的费用明细',
+      'turnCost.detailTitle': '回复费用明细',
+      'turnCost.detailTotal': '合计',
+      'turnCost.detailRequests': '{count} 次模型调用',
+      'turnCost.detailTokens': '输入 {input} · 输出 {output}',
+      'turnCost.detailCache': '缓存读取 {cacheRead} · 缓存写入 {cacheWrite}',
+      'turnCost.detailReasoning': '推理 {reasoning}',
+      'turnCost.detailModelsTitle': '使用的模型',
+      'turnCost.detailModelsEmpty': '本轮回复尚无已映射的模型调用。',
+      'turnCost.detailCallsTitle': '模型调用（{count}）',
+      'turnCost.detailCall': '第 {index} 次调用',
+      'turnCost.detailCallMeta': '输入 {input} · 输出 {output}',
+      'turnCost.detailCallCache': '缓存读取 {cacheRead} · 缓存写入 {cacheWrite}',
+      'turnCost.detailLoading': '正在加载回复费用明细…',
+      'turnCost.detailError': '无法加载回复费用明细。',
+      'turnCost.detailClose': '关闭',
+      'sessionCost.detailOpenAria': '显示本会话的费用明细',
+      'sessionCost.detailTitle': '会话费用明细',
+      'sessionCost.detailTotal': '合计',
+      'sessionCost.detailOwn': '本会话',
+      'sessionCost.detailSubagents': '子代理（{count}）',
+      'sessionCost.detailSubagentTitle': '子代理会话',
+      'sessionCost.detailSubagentFallback': '子代理 {id}',
+      'sessionCost.detailSubagentsEmpty': '尚无计费的子代理会话。',
+      'sessionCost.detailRowMeta': '{requests} 次请求 · {tokens} tokens',
+      'sessionCost.detailNote': '费用为服务商报告的实际计费。RouterPlus Pass 调用显示其推理费用。Token 为输入与输出之和。',
+      'sessionCost.detailClose': '关闭',
+
       /* 可选的 OpenRouter `user` 字段。部分端点的数据政策要求请求带有用户身份；没有时，
          所有请求在上游共用一个账户级身份，一个用户被拦截就可能影响整个账户。默认关闭：
          这是本插件唯一一个关于"人"而不是关于"请求"的字段。 */
@@ -1567,6 +1650,68 @@ window.__ModuleLoader__.load({
       } catch (error) {
         return t('usage.usd', { value: number.toFixed(2) });
       }
+    }
+
+    /**
+     * The Session header chip's text and hover breakdown. Null until the relay has
+     * billed a call in this Session tree, so a new conversation draws no `$0.00`.
+     */
+    function sessionCostSummary(t, usage) {
+      if (usage === null || usage === undefined) return null;
+      if (usage.total.requests <= 0 && usage.total.costUsd <= 0) return null;
+      const totalText = usdText(t, usage.total.costUsd);
+      const ownText = usdText(t, usage.own.costUsd);
+      const subagentsText = usdText(t, usage.subagents.costUsd);
+      const count = usage.subagents.sessions;
+      const title = count > 0
+        ? t('sessionCost.titleWithSubagents', {
+            total: totalText,
+            own: ownText,
+            subagents: subagentsText,
+            count: formatCount(count),
+            sessions: count === 1 ? t('sessionCost.subagentOne') : t('sessionCost.subagentMany'),
+          })
+        : t('sessionCost.title', { total: totalText });
+      return {
+        label: t('sessionCost.label'),
+        amount: totalText,
+        text: t('sessionCost.text', { amount: totalText }),
+        title: title,
+        hasSubagents: count > 0,
+      };
+    }
+
+    /**
+     * One completed response's cost line. A turn with no mapped relayed calls draws
+     * nothing instead of claiming it was free.
+     */
+    function turnCostSummary(t, row) {
+      if (row === null || row === undefined) return null;
+      if (row.requests <= 0 && row.costUsd <= 0) return null;
+      const amount = usdText(t, row.costUsd);
+      const count = row.requests;
+      return {
+        label: t('turnCost.label'),
+        amount: amount,
+        text: t('turnCost.text', { amount: amount }),
+        title: t('turnCost.title', {
+          count: formatCount(count),
+          calls: count === 1 ? t('turnCost.callOne') : t('turnCost.callMany'),
+        }),
+      };
+    }
+
+    /** The turn number from a TurnTail owner's TurnLocation, or a bare number. */
+    function turnNumberOf(value) {
+      if (value !== null && typeof value === 'object') return finiteNumber(value.turn);
+      return finiteNumber(value);
+    }
+
+    /** The cost bucket for the TurnTail owner's turn, or null when none is mapped. */
+    function turnCostRow(usage, turnValue) {
+      const turn = turnNumberOf(turnValue);
+      if (usage === null || usage === undefined || turn === null) return null;
+      return usage.turns.find((entry) => entry.turn === turn) ?? null;
     }
 
     /**
@@ -3359,6 +3504,133 @@ window.__ModuleLoader__.load({
       };
     }
 
+    /** One money bucket from `/session-usage`; null when its cost is not a number. */
+    function normalizeSessionCostPart(value) {
+      if (!isPlainObject(value)) return null;
+      const costUsd = finiteNumber(value.costUsd);
+      if (costUsd === null) return null;
+      return {
+        requests: countNumber(value.requests),
+        promptTokens: countNumber(value.promptTokens),
+        completionTokens: countNumber(value.completionTokens),
+        costUsd,
+      };
+    }
+
+    /**
+     * One Session's cost answer from `/session-usage`. Null means the route or its
+     * shape is absent, so the header draws nothing rather than a confident `$0.00`.
+     */
+    function normalizeSessionUsage(payload) {
+      if (!isPlainObject(payload) || payload.ok !== true) return null;
+      const session = stringValue(payload.session).trim();
+      if (session === '') return null;
+      const own = normalizeSessionCostPart(payload.own);
+      const total = normalizeSessionCostPart(payload.total);
+      const subagentsPart = normalizeSessionCostPart(payload.subagents);
+      if (own === null || total === null || subagentsPart === null) return null;
+      const subagents = Object.assign(
+        { sessions: countNumber(payload.subagents.sessions) },
+        subagentsPart,
+      );
+      const turns = [];
+      const source = Array.isArray(payload.turns) ? payload.turns : [];
+      for (const entry of source) {
+        if (!isPlainObject(entry)) continue;
+        const turn = finiteNumber(entry.turn);
+        if (turn === null || turn < 0 || Math.floor(turn) !== turn) continue;
+        const part = normalizeSessionCostPart(entry);
+        if (part === null) continue;
+        turns.push(Object.assign({ turn: turn }, part));
+      }
+      const subagentSessions = [];
+      const rowSource = Array.isArray(payload.subagentSessions) ? payload.subagentSessions : [];
+      for (const entry of rowSource) {
+        if (!isPlainObject(entry)) continue;
+        const rowSession = stringValue(entry.session).trim();
+        if (rowSession === '') continue;
+        const part = normalizeSessionCostPart(entry);
+        if (part === null) continue;
+        subagentSessions.push({
+          session: rowSession,
+          title: stringValue(entry.title).trim(),
+          name: stringValue(entry.name).trim(),
+          requests: part.requests,
+          promptTokens: part.promptTokens,
+          completionTokens: part.completionTokens,
+          costUsd: part.costUsd,
+          lastAt: finiteNumber(entry.lastAt),
+        });
+      }
+      return {
+        session: session,
+        own: own,
+        subagents: subagents,
+        subagentSessions: subagentSessions,
+        total: total,
+        turns: turns,
+      };
+    }
+
+    /** One token/cost bucket of a `/turn-cost` answer. */
+    function normalizeTurnBucket(value) {
+      if (!isPlainObject(value)) return null;
+      const costUsd = finiteNumber(value.costUsd);
+      if (costUsd === null) return null;
+      return {
+        requests: countNumber(value.requests),
+        promptTokens: countNumber(value.promptTokens),
+        completionTokens: countNumber(value.completionTokens),
+        cacheReadTokens: countNumber(value.cacheReadTokens),
+        cacheWriteTokens: countNumber(value.cacheWriteTokens),
+        reasoningTokens: countNumber(value.reasoningTokens),
+        costUsd,
+      };
+    }
+
+    /** One mapped model call in a response detail. */
+    function normalizeTurnCall(entry) {
+      if (!isPlainObject(entry)) return null;
+      const costUsd = finiteNumber(entry.costUsd);
+      if (costUsd === null) return null;
+      return {
+        at: finiteNumber(entry.at),
+        model: stringValue(entry.model).trim(),
+        promptTokens: countNumber(entry.promptTokens),
+        completionTokens: countNumber(entry.completionTokens),
+        cacheReadTokens: countNumber(entry.cacheReadTokens),
+        cacheWriteTokens: countNumber(entry.cacheWriteTokens),
+        reasoningTokens: countNumber(entry.reasoningTokens),
+        costUsd,
+        providerName: stringValue(entry.providerName).trim(),
+        servedTier: stringValue(entry.servedTier).trim(),
+        preset: stringValue(entry.preset).trim(),
+      };
+    }
+
+    /** One response's detail from `/turn-cost`. Null means the route or shape is absent. */
+    function normalizeTurnUsage(payload) {
+      if (!isPlainObject(payload) || payload.ok !== true) return null;
+      const session = stringValue(payload.session).trim();
+      const turn = finiteNumber(payload.turn);
+      if (session === '' || turn === null || turn < 0 || Math.floor(turn) !== turn) return null;
+      const total = normalizeTurnBucket(payload.total);
+      if (total === null) return null;
+      const models = [];
+      for (const entry of Array.isArray(payload.models) ? payload.models : []) {
+        if (!isPlainObject(entry)) continue;
+        const bucket = normalizeTurnBucket(entry);
+        if (bucket === null) continue;
+        models.push(Object.assign({ model: stringValue(entry.model).trim() }, bucket));
+      }
+      const calls = [];
+      for (const entry of Array.isArray(payload.calls) ? payload.calls : []) {
+        const call = normalizeTurnCall(entry);
+        if (call !== null) calls.push(call);
+      }
+      return { session: session, turn: turn, total: total, models: models, calls: calls };
+    }
+
     /** Validate the `/targets` payload; null means an unexpected shape. */
     function normalizeTargets(payload) {
       if (!isPlainObject(payload)) return null;
@@ -4493,6 +4765,152 @@ window.__ModuleLoader__.load({
       color: COLORS.primary,
       font: FONTS.smallStrong,
       fontVariantNumeric: 'tabular-nums',
+    };
+
+    /* Session-header cost readout: the same compact rhythm as the header icons. */
+    const SESSION_COST_CHIP_STYLE = {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '5px',
+      height: '28px',
+      padding: '0 8px',
+      borderRadius: 'var(--dsw-radius-sm, 6px)',
+      color: COLORS.secondary,
+      font: FONTS.small,
+      lineHeight: '18px',
+      fontVariantNumeric: 'tabular-nums',
+      whiteSpace: 'nowrap',
+      userSelect: 'none',
+      flex: 'none',
+    };
+    const SESSION_COST_LABEL_STYLE = { color: COLORS.secondary, font: FONTS.tiny };
+    const SESSION_COST_AMOUNT_STYLE = {
+      color: COLORS.primary,
+      font: FONTS.smallStrong,
+      fontVariantNumeric: 'tabular-nums',
+    };
+
+    /* One quiet line below a completed response, above its action row. */
+    const TURN_COST_STYLE = {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '5px',
+      color: COLORS.secondary,
+      font: FONTS.tiny,
+      lineHeight: '18px',
+      fontVariantNumeric: 'tabular-nums',
+      whiteSpace: 'nowrap',
+      userSelect: 'none',
+    };
+    const TURN_COST_LABEL_STYLE = { color: COLORS.secondary, font: FONTS.tiny };
+    const TURN_COST_AMOUNT_STYLE = {
+      color: COLORS.primary,
+      font: FONTS.tiny,
+      fontVariantNumeric: 'tabular-nums',
+    };
+    function turnCostChipStyle(state) {
+      return Object.assign({}, TURN_COST_STYLE, {
+        appearance: 'none',
+        WebkitAppearance: 'none',
+        border: 0,
+        margin: 0,
+        padding: '1px 4px',
+        cursor: 'pointer',
+        background: state.open || state.hovered ? COLORS.fill : 'transparent',
+        outline: state.focused ? '2px solid ' + COLORS.brand : 'none',
+        outlineOffset: '-2px',
+      });
+    }
+
+    /* Breakdown popover, mounted on document.body so the title cluster cannot clip it. */
+    const SESSION_COST_BACKDROP_STYLE = {
+      position: 'fixed',
+      inset: 0,
+      zIndex: 1290,
+      background: 'transparent',
+    };
+    const SESSION_COST_POPOVER_STYLE = {
+      position: 'fixed',
+      zIndex: 1300,
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '10px',
+      width: 'min(360px, calc(100vw - 16px))',
+      maxHeight: 'min(70vh, 560px)',
+      overflowY: 'auto',
+      boxSizing: 'border-box',
+      padding: '12px',
+      border: '1px solid ' + COLORS.borderStrong,
+      borderRadius: 'var(--dsw-radius-lg, 12px)',
+      background: COLORS.layerTwo,
+      color: COLORS.primary,
+      font: FONTS.small,
+      boxShadow: 'var(--dsw-elevation-prominent, 0 12px 32px rgba(0, 0, 0, 0.28))',
+    };
+    const SESSION_COST_POPOVER_HEAD_STYLE = {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: '8px',
+    };
+    const SESSION_COST_POPOVER_TITLE_STYLE = {
+      margin: 0,
+      color: COLORS.primary,
+      font: FONTS.smallStrong,
+    };
+    const SESSION_COST_POPOVER_CLOSE_STYLE = {
+      appearance: 'none',
+      border: 0,
+      margin: 0,
+      padding: '2px 6px',
+      borderRadius: '6px',
+      background: 'transparent',
+      color: COLORS.secondary,
+      cursor: 'pointer',
+      font: FONTS.smallStrong,
+    };
+    const SESSION_COST_POPOVER_SECTION_STYLE = {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '6px',
+      paddingTop: '8px',
+      borderTop: '1px solid ' + COLORS.border,
+    };
+    const SESSION_COST_POPOVER_LABEL_STYLE = {
+      color: COLORS.secondary,
+      font: FONTS.tiny,
+      letterSpacing: '0.02em',
+    };
+    const SESSION_COST_POPOVER_ROW_STYLE = {
+      display: 'flex',
+      alignItems: 'baseline',
+      justifyContent: 'space-between',
+      gap: '12px',
+      minWidth: 0,
+    };
+    const SESSION_COST_POPOVER_NAME_STYLE = {
+      minWidth: 0,
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap',
+      color: COLORS.primary,
+      font: FONTS.small,
+    };
+    const SESSION_COST_POPOVER_META_STYLE = {
+      color: COLORS.secondary,
+      font: FONTS.tiny,
+      fontVariantNumeric: 'tabular-nums',
+    };
+    const SESSION_COST_POPOVER_AMOUNT_STYLE = {
+      flex: '0 0 auto',
+      color: COLORS.primary,
+      font: FONTS.smallStrong,
+      fontVariantNumeric: 'tabular-nums',
+    };
+    const SESSION_COST_POPOVER_NOTE_STYLE = {
+      margin: 0,
+      color: COLORS.secondary,
+      font: FONTS.tiny,
     };
 
     const USAGE_MODEL_LIST_STYLE = {
@@ -9717,6 +10135,729 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /* -------------------------- session cost feed and cost readouts */
+
+    /**
+     * Shared poll of `/session-usage` per Session. The header chip and every response
+     * cost line in that Session subscribe to one feed, so opening a long conversation
+     * still sends one request per interval instead of one per message.
+     */
+    /** @type {Map<string, any>} */
+    const sessionCostFeeds = new Map();
+
+    function createSessionCostFeed(sessionId) {
+      let snapshot = null;
+      let timer = null;
+      let inflight = null;
+      let stopped = true;
+      const listeners = new Set();
+
+      const notify = () => {
+        for (const listener of listeners) {
+          try {
+            listener(snapshot);
+          } catch (error) {
+            /* one listener must not break the remaining subscribers */
+          }
+        }
+      };
+
+      const schedule = (delayMs) => {
+        if (stopped) return;
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          void tick();
+        }, delayMs);
+      };
+
+      const load = async () => {
+        const controller = new AbortController();
+        inflight = controller;
+        const timeout = setTimeout(() => {
+          try {
+            controller.abort();
+          } catch (error) {
+            /* already settled */
+          }
+        }, STATUS_TIMEOUT_MS);
+        try {
+          const response = await fetch(
+            controlUrl('/session-usage?session=' + encodeURIComponent(sessionId)),
+            {
+              method: 'GET',
+              mode: 'cors',
+              cache: 'no-store',
+              headers: { accept: 'application/json' },
+              signal: controller.signal,
+            },
+          );
+          if (!response.ok) return null;
+          let payload = null;
+          try {
+            payload = await response.json();
+          } catch (error) {
+            payload = null;
+          }
+          return normalizeSessionUsage(payload);
+        } finally {
+          clearTimeout(timeout);
+          if (inflight === controller) inflight = null;
+        }
+      };
+
+      async function tick() {
+        if (stopped) return;
+        const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        if (!hidden) {
+          let next = null;
+          try {
+            next = await load();
+          } catch (error) {
+            /* A refusal, timeout or reloading Host keeps the last good snapshot. */
+            next = null;
+          }
+          if (stopped) return;
+          if (next !== null) {
+            snapshot = next;
+            notify();
+          }
+        }
+        schedule(SESSION_COST_POLL_INTERVAL_MS);
+      }
+
+      const feed = {
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => {
+          listeners.add(listener);
+          if (listeners.size === 1) {
+            stopped = false;
+            schedule(0);
+          }
+          return () => {
+            listeners.delete(listener);
+            if (listeners.size > 0) return;
+            stopped = true;
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            if (inflight !== null) {
+              try {
+                inflight.abort();
+              } catch (error) {
+                /* already settled */
+              }
+              inflight = null;
+            }
+            if (sessionCostFeeds.get(sessionId) === feed) sessionCostFeeds.delete(sessionId);
+          };
+        },
+      };
+      return feed;
+    }
+
+    function getSessionCostFeed(sessionId) {
+      let feed = sessionCostFeeds.get(sessionId);
+      if (feed === undefined) {
+        feed = createSessionCostFeed(sessionId);
+        sessionCostFeeds.set(sessionId, feed);
+      }
+      return feed;
+    }
+
+    function useSessionCost(sessionId) {
+      const id = stringValue(sessionId).trim();
+      const feed = id === '' ? null : getSessionCostFeed(id);
+      const [snapshot, setSnapshot] = React.useState(() => (feed === null ? null : feed.getSnapshot()));
+      React.useEffect(() => {
+        if (feed === null) {
+          setSnapshot(null);
+          return undefined;
+        }
+        setSnapshot(feed.getSnapshot());
+        return feed.subscribe(setSnapshot);
+      }, [feed]);
+      return feed === null ? null : snapshot;
+    }
+
+    /** Compact id fallback for a subagent the Host has no title for. */
+    function shortSessionLabel(id) {
+      const text = stringValue(id);
+      if (text.length <= 16) return text;
+      return text.slice(0, 8) + '\u2026' + text.slice(-4);
+    }
+
+    function sessionCostChipStyle(state) {
+      return Object.assign({}, SESSION_COST_CHIP_STYLE, {
+        appearance: 'none',
+        WebkitAppearance: 'none',
+        border: 0,
+        margin: 0,
+        cursor: 'pointer',
+        background: state.open || state.hovered ? COLORS.fill : 'transparent',
+        outline: state.focused ? '2px solid ' + COLORS.brand : 'none',
+        outlineOffset: '-2px',
+      });
+    }
+
+    /** Detail card rendered into its own body root, so the title cluster cannot clip it. */
+    function SessionCostDetails(props) {
+      const t = props.t;
+      const usage = props.usage;
+      const anchor = props.anchor;
+      const onClose = props.onClose;
+      React.useEffect(() => {
+        if (typeof document === 'undefined') return undefined;
+        const onKey = (event) => {
+          if (event.key === 'Escape') onClose();
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, [onClose]);
+      if (usage === null || usage === undefined) return null;
+      const meta = (part) => t('sessionCost.detailRowMeta', {
+        requests: formatCount(part.requests),
+        tokens: formatCount(part.promptTokens + part.completionTokens),
+      });
+      const stat = (label, part) => h(
+        'div',
+        { key: label, style: { display: 'flex', flexDirection: 'column', gap: '1px' } },
+        h(
+          'div',
+          { style: SESSION_COST_POPOVER_ROW_STYLE },
+          h('span', { style: SESSION_COST_POPOVER_NAME_STYLE }, label),
+          h('span', { style: SESSION_COST_POPOVER_AMOUNT_STYLE }, usdText(t, part.costUsd)),
+        ),
+        h('span', { style: SESSION_COST_POPOVER_META_STYLE }, meta(part)),
+      );
+      const subagentRows = Array.isArray(usage.subagentSessions) ? usage.subagentSessions : [];
+      return h(
+        React.Fragment,
+        null,
+        h('div', { style: SESSION_COST_BACKDROP_STYLE, onClick: onClose, 'aria-hidden': 'true' }),
+        h(
+          'div',
+          {
+            role: 'dialog',
+            'aria-label': t('sessionCost.detailTitle'),
+            'data-openrouter-plus': 'session-cost-details-panel',
+            style: Object.assign({}, SESSION_COST_POPOVER_STYLE, { left: anchor.left + 'px', top: anchor.top + 'px' }),
+          },
+          h(
+            'div',
+            { style: SESSION_COST_POPOVER_HEAD_STYLE },
+            h('span', { style: SESSION_COST_POPOVER_TITLE_STYLE }, t('sessionCost.detailTitle')),
+            h('button', { type: 'button', style: SESSION_COST_POPOVER_CLOSE_STYLE, 'aria-label': t('sessionCost.detailClose'), onClick: onClose }, '\u00d7'),
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            stat(t('sessionCost.detailTotal'), usage.total),
+            stat(t('sessionCost.detailOwn'), usage.own),
+            stat(t('sessionCost.detailSubagents', { count: formatCount(usage.subagents.sessions) }), usage.subagents),
+          ),
+          h(
+            'div',
+            { style: SESSION_COST_POPOVER_SECTION_STYLE },
+            h('span', { style: SESSION_COST_POPOVER_LABEL_STYLE }, t('sessionCost.detailSubagentTitle')),
+            subagentRows.length === 0
+              ? h('p', { style: SESSION_COST_POPOVER_NOTE_STYLE }, t('sessionCost.detailSubagentsEmpty'))
+              : subagentRows.map((row) => {
+                  const name = stringValue(row.name).trim();
+                  const title = stringValue(row.title).trim();
+                  /* Prefer the subagent's own title, then its catalog name, then a short
+                     Session id. When both title and name exist, the name rides the meta line. */
+                  const label = title !== ''
+                    ? title
+                    : name !== ''
+                      ? name
+                      : t('sessionCost.detailSubagentFallback', { id: shortSessionLabel(row.session) });
+                  const metaText = (title !== '' && name !== '' && name !== title ? name + ' · ' : '') + meta(row);
+                  return h(
+                    'div',
+                    { key: row.session, title: row.session, style: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 } },
+                    h(
+                      'div',
+                      { style: SESSION_COST_POPOVER_ROW_STYLE },
+                      h('span', { style: SESSION_COST_POPOVER_NAME_STYLE }, label),
+                      h('span', { style: SESSION_COST_POPOVER_AMOUNT_STYLE }, usdText(t, row.costUsd)),
+                    ),
+                    h('span', { style: SESSION_COST_POPOVER_META_STYLE }, metaText),
+                  );
+                }),
+          ),
+          h('p', { style: SESSION_COST_POPOVER_NOTE_STYLE }, t('sessionCost.detailNote')),
+        ),
+      );
+    }
+
+    function createSessionCostPopoverMount() {
+      let host = null;
+      let root = null;
+      let current = null;
+      const available = ReactDOM !== null && typeof document !== 'undefined';
+
+      function close() {
+        if (root !== null) root.render(null);
+        current = null;
+      }
+
+      function render() {
+        if (root === null || current === null) return;
+        const onClose = current.onClose;
+        root.render(h(SessionCostDetails, {
+          t: current.t,
+          usage: current.usage,
+          anchor: current.anchor,
+          onClose: () => {
+            close();
+            if (typeof onClose === 'function') onClose();
+          },
+        }));
+      }
+
+      function open(options) {
+        if (!available || options === null || options === undefined) return false;
+        if (options.usage === null || options.usage === undefined || options.anchor === null || options.anchor === undefined) return false;
+        if (host === null) {
+          host = document.createElement('div');
+          host.setAttribute('data-openrouter-plus', 'session-cost-popover');
+          document.body.appendChild(host);
+          root = ReactDOM.createRoot(host);
+        }
+        current = { t: options.t, usage: options.usage, anchor: options.anchor, onClose: options.onClose };
+        render();
+        return true;
+      }
+
+      function update(options) {
+        if (current === null || options === null || options === undefined) return false;
+        current = {
+          t: options.t,
+          usage: options.usage,
+          anchor: options.anchor === undefined ? current.anchor : options.anchor,
+          onClose: current.onClose,
+        };
+        render();
+        return true;
+      }
+
+      function destroy() {
+        try {
+          if (root !== null) root.unmount();
+        } catch (error) {
+          /* a root already torn down by the shell */
+        }
+        root = null;
+        if (host !== null && host.parentNode !== null) host.parentNode.removeChild(host);
+        host = null;
+        current = null;
+      }
+
+      return { available, open, update, close, destroy };
+    }
+
+    const sessionCostPopoverMount = createSessionCostPopoverMount();
+
+    /** Complete detail card for one response, fetched on open from `/turn-cost`. */
+    function TurnCostDetails(props) {
+      const t = props.t;
+      const sessionId = props.sessionId;
+      const turn = props.turn;
+      const anchor = props.anchor;
+      const onClose = props.onClose;
+      const [state, setState] = React.useState({ status: 'loading', detail: null });
+
+      React.useEffect(() => {
+        let cancelled = false;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        setState({ status: 'loading', detail: null });
+        (async () => {
+          try {
+            const response = await fetch(
+              controlUrl('/turn-cost?session=' + encodeURIComponent(sessionId) + '&turn=' + encodeURIComponent(String(turn))),
+              {
+                method: 'GET',
+                mode: 'cors',
+                cache: 'no-store',
+                headers: { accept: 'application/json' },
+                signal: controller === null ? undefined : controller.signal,
+              },
+            );
+            if (!response.ok) throw new Error('turn-cost status');
+            const payload = await response.json();
+            const detail = normalizeTurnUsage(payload);
+            if (detail === null) throw new Error('turn-cost shape');
+            if (!cancelled) setState({ status: 'ready', detail: detail });
+          } catch (error) {
+            if (!cancelled) setState({ status: 'error', detail: null });
+          }
+        })();
+        return () => {
+          cancelled = true;
+          if (controller !== null) {
+            try {
+              controller.abort();
+            } catch (error) {
+              /* already settled */
+            }
+          }
+        };
+      }, [sessionId, turn]);
+
+      React.useEffect(() => {
+        if (typeof document === 'undefined') return undefined;
+        const onKey = (event) => {
+          if (event.key === 'Escape') onClose();
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, [onClose]);
+
+      const callsWord = (count) => (count === 1 ? t('turnCost.callOne') : t('turnCost.callMany'));
+      const tokensText = (part) => t('turnCost.detailTokens', {
+        input: formatCount(part.promptTokens),
+        output: formatCount(part.completionTokens),
+      });
+      const extraLines = (part) => {
+        const lines = [];
+        if (part.cacheReadTokens > 0 || part.cacheWriteTokens > 0) {
+          lines.push(
+            h('span', { key: 'cache', style: SESSION_COST_POPOVER_META_STYLE },
+              t('turnCost.detailCache', {
+                cacheRead: formatCount(part.cacheReadTokens),
+                cacheWrite: formatCount(part.cacheWriteTokens),
+              })),
+          );
+        }
+        if (part.reasoningTokens > 0) {
+          lines.push(
+            h('span', { key: 'reasoning', style: SESSION_COST_POPOVER_META_STYLE },
+              t('turnCost.detailReasoning', { reasoning: formatCount(part.reasoningTokens) })),
+          );
+        }
+        return lines;
+      };
+
+      const header = h(
+        'div',
+        { style: SESSION_COST_POPOVER_HEAD_STYLE },
+        h('span', { style: SESSION_COST_POPOVER_TITLE_STYLE }, t('turnCost.detailTitle')),
+        h('button', { type: 'button', style: SESSION_COST_POPOVER_CLOSE_STYLE, 'aria-label': t('turnCost.detailClose'), onClick: onClose }, '\u00d7'),
+      );
+
+      let body = null;
+      if (state.status === 'loading') {
+        body = h('p', { style: SESSION_COST_POPOVER_NOTE_STYLE }, t('turnCost.detailLoading'));
+      } else if (state.detail === null) {
+        body = h('p', { style: SESSION_COST_POPOVER_NOTE_STYLE }, t('turnCost.detailError'));
+      } else {
+        const detail = state.detail;
+        const models = detail.models.map((row, index) => h(
+          'div',
+          { key: row.model === '' ? 'model-' + String(index) : row.model, title: row.model, style: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 } },
+          h(
+            'div',
+            { style: SESSION_COST_POPOVER_ROW_STYLE },
+            h('span', { style: SESSION_COST_POPOVER_NAME_STYLE }, row.model === '' ? t('common.notAvailable') : row.model),
+            h('span', { style: SESSION_COST_POPOVER_AMOUNT_STYLE }, usdText(t, row.costUsd)),
+          ),
+          h('span', { style: SESSION_COST_POPOVER_META_STYLE },
+            t('turnCost.detailRequests', { count: formatCount(row.requests), calls: callsWord(row.requests) }) + ' \u00b7 ' + tokensText(row)),
+          extraLines(row),
+        ));
+        const calls = detail.calls.map((call, index) => h(
+          'div',
+          { key: String(index), style: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 } },
+          h(
+            'div',
+            { style: SESSION_COST_POPOVER_ROW_STYLE },
+            h('span', { style: SESSION_COST_POPOVER_NAME_STYLE }, call.model === '' ? t('turnCost.detailCall', { index: formatCount(index + 1) }) : call.model),
+            h('span', { style: SESSION_COST_POPOVER_AMOUNT_STYLE }, usdText(t, call.costUsd)),
+          ),
+          h('span', { style: SESSION_COST_POPOVER_META_STYLE },
+            [
+              t('turnCost.detailCall', { index: formatCount(index + 1) }),
+              call.providerName,
+              call.servedTier,
+              clockTime(call.at),
+            ].filter((value) => value !== '').join(' \u00b7 ')),
+          h('span', { style: SESSION_COST_POPOVER_META_STYLE }, tokensText(call)),
+          extraLines(call),
+        ));
+        body = h(
+          React.Fragment,
+          null,
+          h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            h(
+              'div',
+              { style: SESSION_COST_POPOVER_ROW_STYLE },
+              h('span', { style: SESSION_COST_POPOVER_NAME_STYLE }, t('turnCost.detailTotal')),
+              h('span', { style: SESSION_COST_POPOVER_AMOUNT_STYLE }, usdText(t, detail.total.costUsd)),
+            ),
+            h('span', { style: SESSION_COST_POPOVER_META_STYLE },
+              t('turnCost.detailRequests', { count: formatCount(detail.total.requests), calls: callsWord(detail.total.requests) })),
+            h('span', { style: SESSION_COST_POPOVER_META_STYLE }, tokensText(detail.total)),
+            extraLines(detail.total),
+          ),
+          h(
+            'div',
+            { style: SESSION_COST_POPOVER_SECTION_STYLE },
+            h('span', { style: SESSION_COST_POPOVER_LABEL_STYLE }, t('turnCost.detailModelsTitle')),
+            models.length === 0
+              ? h('p', { style: SESSION_COST_POPOVER_NOTE_STYLE }, t('turnCost.detailModelsEmpty'))
+              : models,
+          ),
+          h(
+            'div',
+            { style: SESSION_COST_POPOVER_SECTION_STYLE },
+            h('span', { style: SESSION_COST_POPOVER_LABEL_STYLE }, t('turnCost.detailCallsTitle', { count: formatCount(detail.calls.length) })),
+            calls.length === 0
+              ? h('p', { style: SESSION_COST_POPOVER_NOTE_STYLE }, t('turnCost.detailModelsEmpty'))
+              : calls,
+          ),
+          h('p', { style: SESSION_COST_POPOVER_NOTE_STYLE }, t('sessionCost.detailNote')),
+        );
+      }
+
+      const placement = anchor.bottom !== undefined
+        ? { left: anchor.left + 'px', bottom: anchor.bottom + 'px' }
+        : { left: anchor.left + 'px', top: anchor.top + 'px' };
+      return h(
+        React.Fragment,
+        null,
+        h('div', { style: SESSION_COST_BACKDROP_STYLE, onClick: onClose, 'aria-hidden': 'true' }),
+        h(
+          'div',
+          {
+            role: 'dialog',
+            'aria-label': t('turnCost.detailTitle'),
+            'data-openrouter-plus': 'turn-cost-details-panel',
+            style: Object.assign({}, SESSION_COST_POPOVER_STYLE, {
+              width: 'min(420px, calc(100vw - 16px))',
+            }, finiteNumber(anchor.maxHeight) === null ? {} : { maxHeight: anchor.maxHeight + 'px' }, placement),
+          },
+          header,
+          body,
+        ),
+      );
+    }
+
+    function createTurnCostPopoverMount() {
+      let host = null;
+      let root = null;
+      const available = ReactDOM !== null && typeof document !== 'undefined';
+
+      function close() {
+        if (root !== null) root.render(null);
+      }
+
+      function open(options) {
+        if (!available || options === null || options === undefined) return false;
+        if (options.sessionId === '' || !Number.isFinite(options.turn) || options.anchor === null || options.anchor === undefined) return false;
+        if (host === null) {
+          host = document.createElement('div');
+          host.setAttribute('data-openrouter-plus', 'turn-cost-popover');
+          document.body.appendChild(host);
+          root = ReactDOM.createRoot(host);
+        }
+        const onClose = options.onClose;
+        root.render(h(TurnCostDetails, {
+          t: options.t,
+          sessionId: options.sessionId,
+          turn: options.turn,
+          anchor: options.anchor,
+          onClose: () => {
+            close();
+            if (typeof onClose === 'function') onClose();
+          },
+        }));
+        return true;
+      }
+
+      function destroy() {
+        try {
+          if (root !== null) root.unmount();
+        } catch (error) {
+          /* a root already torn down by the shell */
+        }
+        root = null;
+        if (host !== null && host.parentNode !== null) host.parentNode.removeChild(host);
+        host = null;
+      }
+
+      return { available, open, close, destroy };
+    }
+
+    const turnCostPopoverMount = createTurnCostPopoverMount();
+
+    /** Title-adjacent Session header readout: combined cost for this Session tree. */
+    function SessionCostChip(props) {
+      const t = props.t;
+      const usage = useSessionCost(props.sessionId);
+      const summary = sessionCostSummary(t, usage);
+      const [open, setOpen] = React.useState(false);
+      const [hovered, setHovered] = React.useState(false);
+      const [focused, setFocused] = React.useState(false);
+      const chipRef = React.useRef(null);
+
+      const anchorFor = () => {
+        const node = chipRef.current;
+        if (node !== null && node !== undefined && typeof node.getBoundingClientRect === 'function' && typeof window !== 'undefined') {
+          const rect = node.getBoundingClientRect();
+          const viewport = Number(window.innerWidth) || 0;
+          const maxLeft = Math.max(8, viewport - 368);
+          return {
+            left: Math.max(8, Math.min(Math.round(rect.left), maxLeft)),
+            top: Math.max(8, Math.round(rect.bottom + 6)),
+          };
+        }
+        return { left: 16, top: 48 };
+      };
+
+      const toggle = () => {
+        if (open) {
+          setOpen(false);
+          sessionCostPopoverMount.close();
+          return;
+        }
+        if (!sessionCostPopoverMount.available) return;
+        const opened = sessionCostPopoverMount.open({
+          t: t,
+          usage: usage,
+          anchor: anchorFor(),
+          onClose: () => setOpen(false),
+        });
+        if (opened) setOpen(true);
+      };
+
+      React.useEffect(() => {
+        if (!open) return undefined;
+        if (usage === null || summary === null) {
+          sessionCostPopoverMount.close();
+          setOpen(false);
+          return undefined;
+        }
+        sessionCostPopoverMount.update({ t: t, usage: usage, anchor: anchorFor() });
+        return undefined;
+      }, [open, usage]);
+
+      React.useEffect(() => () => {
+        if (open) sessionCostPopoverMount.close();
+      }, [open]);
+
+      if (summary === null) return null;
+      return h(
+        'button',
+        {
+          ref: chipRef,
+          type: 'button',
+          'data-openrouter-plus': 'session-cost',
+          title: summary.title,
+          'aria-label': summary.title + ' \u2014 ' + t('sessionCost.detailOpenAria'),
+          'aria-haspopup': 'dialog',
+          'aria-expanded': open,
+          onClick: toggle,
+          onMouseEnter: () => setHovered(true),
+          onMouseLeave: () => setHovered(false),
+          onFocus: () => setFocused(true),
+          onBlur: () => setFocused(false),
+          style: sessionCostChipStyle({ open: open, hovered: hovered, focused: focused }),
+        },
+        h('span', { style: SESSION_COST_LABEL_STYLE }, summary.label),
+        h('span', { style: SESSION_COST_AMOUNT_STYLE }, summary.amount),
+        h('span', { 'aria-hidden': 'true', style: { color: COLORS.tertiary, font: FONTS.tiny } }, open ? '\u25b4' : '\u25be'),
+      );
+    }
+
+    /** Quiet, click-open cost line at the end of a completed assistant response. */
+    function TurnCostNotice(props) {
+      const t = props.t;
+      const usage = useSessionCost(props.sessionId);
+      /* The slot hands over the resolved TurnLocation; its number is `turn.turn`. */
+      const row = turnCostRow(usage, props.turn);
+      const summary = turnCostSummary(t, row);
+      const [open, setOpen] = React.useState(false);
+      const [hovered, setHovered] = React.useState(false);
+      const [focused, setFocused] = React.useState(false);
+      const buttonRef = React.useRef(null);
+      const sessionId = stringValue(props.sessionId).trim();
+      const turn = turnNumberOf(props.turn);
+
+      const anchorFor = () => {
+        const node = buttonRef.current;
+        if (node !== null && node !== undefined && typeof node.getBoundingClientRect === 'function' && typeof window !== 'undefined') {
+          const rect = node.getBoundingClientRect();
+          const viewportWidth = Number(window.innerWidth) || 0;
+          const viewportHeight = Number(window.innerHeight) || 0;
+          const maxLeft = Math.max(8, viewportWidth - 428);
+          const left = Math.max(8, Math.min(Math.round(rect.left), maxLeft));
+          const spaceBelow = Math.max(0, viewportHeight - rect.bottom - 6);
+          const spaceAbove = Math.max(0, rect.top - 6);
+          if (spaceBelow < 360 && spaceAbove > spaceBelow) {
+            return {
+              left: left,
+              bottom: Math.max(8, Math.round(viewportHeight - rect.top + 6)),
+              maxHeight: Math.max(180, Math.min(560, Math.round(spaceAbove), Math.round(viewportHeight * 0.7))),
+            };
+          }
+          return {
+            left: left,
+            top: Math.max(8, Math.round(rect.bottom + 6)),
+            maxHeight: Math.max(180, Math.min(560, Math.round(spaceBelow), Math.round(viewportHeight * 0.7))),
+          };
+        }
+        return { left: 16, top: 48, maxHeight: 420 };
+      };
+
+      const toggle = () => {
+        if (open) {
+          setOpen(false);
+          turnCostPopoverMount.close();
+          return;
+        }
+        if (!turnCostPopoverMount.available || sessionId === '' || turn === null) return;
+        const opened = turnCostPopoverMount.open({
+          t: t,
+          sessionId: sessionId,
+          turn: turn,
+          anchor: anchorFor(),
+          onClose: () => setOpen(false),
+        });
+        if (opened) setOpen(true);
+      };
+
+      React.useEffect(() => () => {
+        if (open) turnCostPopoverMount.close();
+      }, [open]);
+
+      if (summary === null) return null;
+      return h(
+        'button',
+        {
+          ref: buttonRef,
+          type: 'button',
+          'data-openrouter-plus': 'turn-cost',
+          title: summary.title,
+          'aria-label': summary.title + ' \u2014 ' + t('turnCost.detailOpenAria'),
+          'aria-haspopup': 'dialog',
+          'aria-expanded': open,
+          onClick: toggle,
+          onMouseEnter: () => setHovered(true),
+          onMouseLeave: () => setHovered(false),
+          onFocus: () => setFocused(true),
+          onBlur: () => setFocused(false),
+          style: turnCostChipStyle({ open: open, hovered: hovered, focused: focused }),
+        },
+        h('span', { style: TURN_COST_LABEL_STYLE }, summary.label),
+        h('span', { style: TURN_COST_AMOUNT_STYLE }, summary.amount),
+        h('span', { 'aria-hidden': 'true', style: { color: COLORS.tertiary, font: FONTS.tiny } }, open ? '\u25b4' : '\u25be'),
+      );
+    }
+
     /**
      * The sidebar foot card: today's spend and the models that produced it.
      *
@@ -10532,6 +11673,12 @@ window.__ModuleLoader__.load({
            anything renders at all, so they are pinnable like the mount readers above. */
         normalizeUsageStatus,
         normalizeUsageRecent,
+        normalizeSessionUsage,
+        normalizeTurnUsage,
+        sessionCostSummary,
+        turnCostSummary,
+        turnNumberOf,
+        turnCostRow,
         pageChrome,
         controlUrl,
         controlBase: CONTROL_BASE,
@@ -10633,10 +11780,15 @@ window.__ModuleLoader__.load({
           'dsh-openrouter-plus: locale dictionaries',
         );
 
-        /* The details dialog is mounted on `document.body`, outside this plugin's tree: a
-           reload has to take its root down or the overlay outlives the bundle that drew it. */
+        /* The details dialog and the cost breakdown are mounted on `document.body`, outside
+           this plugin's tree: a reload has to take their roots down or an overlay outlives
+           the bundle that drew it. */
         ctx.effect(
-          () => () => usageDialogMount.destroy(),
+          () => () => {
+            usageDialogMount.destroy();
+            sessionCostPopoverMount.destroy();
+            turnCostPopoverMount.destroy();
+          },
           'dsh-openrouter-plus: usage dialog root',
         );
 
@@ -10726,6 +11878,36 @@ window.__ModuleLoader__.load({
             { name: 'sidebar.footer.action', id: 'openrouter-plus-usage', order: 0 },
             function OpenRouterPlusUsage(props) {
               return h(UsageBoundary, null, h(UsageCard, Object.assign({}, props, { t: t })));
+            },
+          ),
+        );
+
+        /*
+         * Title-adjacent actions, right after the Agent Mode badge (order -10):
+         * `<title> <mode> <cost>`. The chip reads the Session cost subtree (own bill
+         * plus every subagent below it) and opens nothing; its hover text carries the
+         * own/subagent split. A Host without the route simply draws no chip.
+         */
+        ctx.slots.inject('conversation.session.header.actions', () =>
+          ctx.slots.register(
+            { name: 'conversation.session.header.actions', id: 'openrouter-plus-session-cost', order: -5 },
+            function OpenRouterPlusSessionCost(props) {
+              return h(UsageBoundary, null, h(SessionCostChip, Object.assign({}, props, { t: t })));
+            },
+          ),
+        );
+
+        /*
+         * The completed-Turn tail: a quiet cost line above the action row. Its turn
+         * total sums every relayed model call whose finalized assistant message carried
+         * usage, including intermediate tool-call steps, so a response with tools
+         * shows its full bill rather than only the final call.
+         */
+        ctx.slots.inject('conversation.chat.turnTail', () =>
+          ctx.slots.register(
+            { name: 'conversation.chat.turnTail', id: 'openrouter-plus-turn-cost', order: 10 },
+            function OpenRouterPlusTurnCost(props) {
+              return h(UsageBoundary, null, h(TurnCostNotice, Object.assign({}, props, { t: t })));
             },
           ),
         );

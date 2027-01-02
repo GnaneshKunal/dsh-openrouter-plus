@@ -54,6 +54,12 @@ const {
   normalizePresetState,
   normalizeUsageRecent,
   normalizeUsageStatus,
+  normalizeSessionUsage,
+  normalizeTurnUsage,
+  sessionCostSummary,
+  turnCostSummary,
+  turnNumberOf,
+  turnCostRow,
   pinnedMounts,
   presetFromLegacyTier,
   /* The chip's three facets: the readers behind them, and the two dictionaries a new key
@@ -636,6 +642,200 @@ test('a recent request keeps its raw cost fields, under either spelling', () => 
   assert.equal(wire.byok, false, 'only a real true opts the row into BYOK')
   assert.equal(normalizeUsageRecent(null), null)
   assert.equal(normalizeUsageRecent('nope'), null)
+})
+
+test('session usage keeps own, subagent, total and turn buckets', () => {
+  const usage = normalizeSessionUsage({
+    ok: true,
+    session: 'base',
+    own: { requests: 3, promptTokens: 600, completionTokens: 120, costUsd: 0.3 },
+    subagents: { sessions: 2, requests: 3, promptTokens: 510, completionTokens: 101, costUsd: 0.07 },
+    subagentSessions: [
+      { session: 'child-1', title: ' Explore files ', name: ' explorer ', requests: 2, promptTokens: 500, completionTokens: 100, costUsd: 0.07, lastAt: 123 },
+      { session: '', title: 'dropped', requests: 1, costUsd: 0.5 },
+      { session: 'child-2', costUsd: 'bad', requests: 1 },
+      { session: 'child-3', title: '', requests: 1, promptTokens: 10, completionTokens: 1, costUsd: 0 },
+      null,
+    ],
+    total: { requests: 5, promptTokens: 1100, completionTokens: 220, costUsd: 0.37 },
+    turns: [
+      { turn: 1, requests: 2, promptTokens: 350, completionTokens: 70, costUsd: 0.0014 },
+      { turn: -1, requests: 1, costUsd: 1 },
+      { turn: 1.5, requests: 1, costUsd: 1 },
+      { turn: 2, requests: 1, costUsd: 'bad' },
+      null,
+    ],
+  })
+  assert.equal(usage.session, 'base')
+  assert.equal(usage.own.costUsd, 0.3)
+  assert.equal(usage.subagents.sessions, 2)
+  assert.equal(usage.subagents.costUsd, 0.07)
+  assert.equal(usage.total.costUsd, 0.37)
+  assert.deepEqual(usage.subagentSessions, [
+    { session: 'child-1', title: 'Explore files', name: 'explorer', requests: 2, promptTokens: 500, completionTokens: 100, costUsd: 0.07, lastAt: 123 },
+    { session: 'child-3', title: '', name: '', requests: 1, promptTokens: 10, completionTokens: 1, costUsd: 0, lastAt: null },
+  ])
+  assert.deepEqual(usage.turns, [
+    { turn: 1, requests: 2, promptTokens: 350, completionTokens: 70, costUsd: 0.0014 },
+  ])
+
+  for (const junk of [
+    null,
+    {},
+    { ok: false },
+    { ok: true },
+    { ok: true, session: 's', own: {}, subagents: {}, total: {} },
+    { ok: true, session: 's', own: { requests: 1, costUsd: 0.1 }, subagents: {}, total: { requests: 1, costUsd: 0.1 } },
+  ]) {
+    assert.equal(normalizeSessionUsage(junk), null)
+  }
+})
+
+test('turn usage keeps total, per-model buckets and per-call details', () => {
+  const detail = normalizeTurnUsage({
+    ok: true,
+    session: 'base',
+    turn: 2,
+    total: { requests: 2, promptTokens: 350, completionTokens: 70, cacheReadTokens: 120, cacheWriteTokens: 5, reasoningTokens: 12, costUsd: 0.0014 },
+    models: [
+      { model: ' a/model ', requests: 2, promptTokens: 350, completionTokens: 70, cacheReadTokens: 120, cacheWriteTokens: 5, reasoningTokens: 12, costUsd: 0.0014 },
+      { model: '', requests: 1, promptTokens: 5, completionTokens: 1, costUsd: 0 },
+      { model: 'broken', requests: 1, costUsd: 'bad' },
+      null,
+    ],
+    calls: [
+      { at: 1700, model: 'a/model', promptTokens: 150, completionTokens: 30, cacheReadTokens: 20, reasoningTokens: 4, costUsd: 0.0005, providerName: ' DeepInfra ', servedTier: 'flex', preset: 'cheapest', cacheWriteTokens: 1 },
+      { at: 1701, costUsd: 0.0009 },
+      { at: 1702, costUsd: null },
+      null,
+    ],
+  })
+  assert.equal(detail.session, 'base')
+  assert.equal(detail.turn, 2)
+  assert.equal(detail.total.cacheReadTokens, 120)
+  assert.equal(detail.total.reasoningTokens, 12)
+  assert.equal(detail.models.length, 2)
+  assert.equal(detail.models[0].model, 'a/model')
+  assert.equal(detail.models[0].costUsd, 0.0014)
+  assert.equal(detail.calls.length, 2)
+  assert.equal(detail.calls[0].model, 'a/model')
+  assert.equal(detail.calls[0].providerName, 'DeepInfra')
+  assert.equal(detail.calls[0].servedTier, 'flex')
+  assert.equal(detail.calls[0].at, 1700)
+  assert.equal(detail.calls[1].model, '')
+  assert.equal(detail.calls[1].promptTokens, 0)
+  assert.equal(detail.calls[1].cacheReadTokens, 0)
+
+  for (const junk of [
+    null,
+    {},
+    { ok: false },
+    { ok: true, session: 's', turn: -1, total: { costUsd: 0 } },
+    { ok: true, session: 's', turn: 1.5, total: { costUsd: 0 } },
+    { ok: true, session: '', turn: 1, total: { costUsd: 0 } },
+    { ok: true, session: 's', turn: 1, total: {} },
+  ]) {
+    assert.equal(normalizeTurnUsage(junk), null)
+  }
+})
+
+test('the session chip shows the combined total and names the subagent split', () => {
+  const usage = normalizeSessionUsage({
+    ok: true,
+    session: 'base',
+    own: { requests: 1, costUsd: 0.3 },
+    subagents: { sessions: 2, requests: 2, costUsd: 0.07 },
+    total: { requests: 3, costUsd: 0.37 },
+    turns: [],
+  })
+  const summary = sessionCostSummary(en, usage)
+  assert.equal(summary.label, 'Cost')
+  assert.equal(summary.amount, '$0.37')
+  assert.equal(summary.text, 'Cost $0.37')
+  assert.equal(summary.hasSubagents, true)
+  assert.match(summary.title, /Session cost \$0\.37/)
+  assert.match(summary.title, /\$0\.30 this session/)
+  assert.match(summary.title, /\$0\.07 across 2 subagent sessions/)
+
+  const single = normalizeSessionUsage({
+    ok: true, session: 'base', own: { requests: 1, costUsd: 0.3 },
+    subagents: { sessions: 1, requests: 1, costUsd: 0.07 },
+    total: { requests: 2, costUsd: 0.37 }, turns: [],
+  })
+  assert.match(sessionCostSummary(en, single).title, /1 subagent session\b/)
+
+  const only = normalizeSessionUsage({
+    ok: true, session: 'base', own: { requests: 1, costUsd: 0.3 },
+    subagents: { sessions: 0, requests: 0, costUsd: 0 }, total: { requests: 1, costUsd: 0.3 }, turns: [],
+  })
+  assert.equal(sessionCostSummary(en, only).title, 'Session cost $0.30')
+  assert.equal(sessionCostSummary(en, only).hasSubagents, false)
+
+  const empty = normalizeSessionUsage({
+    ok: true, session: 'new', own: { requests: 0, costUsd: 0 },
+    subagents: { sessions: 0, requests: 0, costUsd: 0 }, total: { requests: 0, costUsd: 0 }, turns: [],
+  })
+  assert.equal(sessionCostSummary(en, empty), null, 'a fresh session draws no $0.00')
+  assert.equal(sessionCostSummary(en, null), null)
+  assert.equal(sessionCostSummary(zh, usage).label, '费用')
+})
+
+test('turn cost lines format one completed response and hide missing turns', () => {
+  const row = { turn: 1, requests: 2, promptTokens: 350, completionTokens: 70, costUsd: 0.0014 }
+  const summary = turnCostSummary(en, row)
+  assert.equal(summary.label, 'Response cost')
+  assert.equal(summary.amount, '$0.0014')
+  assert.equal(summary.text, 'Response cost $0.0014')
+  assert.equal(summary.title, 'Relay-billed cost for this response across 2 model calls')
+  assert.equal(turnCostSummary(en, { ...row, requests: 1 }).title, 'Relay-billed cost for this response across 1 model call')
+  assert.equal(turnCostSummary(en, null), null)
+  assert.equal(turnCostSummary(en, { ...row, requests: 0, costUsd: 0 }), null)
+  assert.equal(turnCostSummary(zh, row).label, '本轮费用')
+  assert.equal(turnNumberOf({ turn: 7, status: 'closed' }), 7, 'the slot hands over a TurnLocation')
+  assert.equal(turnNumberOf(7), 7)
+  assert.equal(turnNumberOf(undefined), null)
+  const feed = normalizeSessionUsage({
+    ok: true, session: 's', own: { requests: 2, costUsd: 0.0014 }, subagents: { sessions: 0, requests: 0, costUsd: 0 },
+    total: { requests: 2, costUsd: 0.0014 }, turns: [{ turn: 1, requests: 2, costUsd: 0.0014 }],
+  })
+  assert.deepEqual(turnCostRow(feed, { turn: 1, status: 'closed' }), { turn: 1, requests: 2, promptTokens: 0, completionTokens: 0, costUsd: 0.0014 })
+  assert.equal(turnCostRow(feed, { turn: 2 }), null, 'a turn without mapped relayed calls draws nothing')
+  assert.equal(turnCostRow(null, { turn: 1 }), null)
+})
+
+test('the header and response cost slots are registered', () => {
+  const registrations = []
+  const pending = []
+  const ctx = {
+    effect: (factory) => {
+      const dispose = factory()
+      return () => {
+        if (typeof dispose === 'function') dispose()
+      }
+    },
+    locale: { register: () => () => {}, bind: () => (key) => key },
+    slots: {
+      inject: (name, factory) => {
+        pending.push({ name, factory })
+        return () => {}
+      },
+      register: (entry, component) => {
+        registrations.push({ entry, component })
+        return () => {}
+      },
+    },
+    inject: () => {},
+  }
+  module.apply(ctx)
+  for (const { factory } of pending) factory()
+  const header = registrations.find((item) => item.entry.name === 'conversation.session.header.actions')
+  assert.equal(header.entry.id, 'openrouter-plus-session-cost')
+  assert.equal(header.entry.order, -5, 'sits after the Agent Mode badge at order -10')
+  assert.equal(typeof header.component, 'function')
+  const tail = registrations.find((item) => item.entry.name === 'conversation.chat.turnTail')
+  assert.equal(tail.entry.id, 'openrouter-plus-turn-cost')
+  assert.equal(tail.entry.order, 10)
+  assert.equal(typeof tail.component, 'function')
 })
 
 test('the collapsed badge composes the preset with the precision, and hides it for any', () => {
